@@ -1737,6 +1737,12 @@ void ViveHandBridge::processExperimentReset(mc_control::fsm::Controller & ctl)
   {
     headTask_->target(sva::interpolate(experimentResetFromHead_, experimentStartHead_, smoothRatio));
     headTask_->targetVel(sva::MotionVecd::Zero());
+    // ViveHeadBridge 暂停时保持 hold_target；复位过程中同步更新，复位结束后头停在开始姿态。
+    const std::string headHoldKey = "ANA::ViveHeadBridge::hold_target";
+    if(ctl.datastore().has(headHoldKey))
+    {
+      ctl.datastore().get<sva::PTransformd>(headHoldKey) = headTask_->target();
+    }
   }
   holdCurrentTargets();
 

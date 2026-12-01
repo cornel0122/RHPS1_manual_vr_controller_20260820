@@ -38,6 +38,9 @@ private:
   Eigen::Matrix3d applyHeadRotationAxisMode(const Eigen::Matrix3d & mappedDelta,
                                             const Eigen::Matrix3d & zeroRobotRotation) const;
   void setZero();
+  // Keep the last commanded head target (another state rewrites the same task with its start pose).
+  void holdTarget(mc_control::fsm::Controller & ctl);
+  void commandTarget(mc_control::fsm::Controller & ctl, sva::PTransformd target);
 
 private:
   std::shared_ptr<rclcpp::Node> node_;
@@ -49,6 +52,13 @@ private:
   std::string waistTopic_ = "/tracker_3";
   std::string taskName_ = "ANA::HeadRetargetingTask";
   std::string zeroRequestKey_ = "ANA::ViveHeadBridge::zero_request";
+  // Held head target; the experiment reset in ViveHandBridge updates it while it moves the head.
+  std::string holdKey_ = "ANA::ViveHeadBridge::hold_target";
+  bool holdValid_ = false;
+  bool wasDriving_ = false;
+  double resumeStart_ = -1.0;
+  double resumeBlendDuration_ = 1.0;
+  sva::PTransformd resumeFrom_ = sva::PTransformd::Identity();
   std::string experimentDelayKey_ = "ANA::Experiment::input_delay";
   std::string experimentSessionKey_ = "ANA::Experiment::session_id";
   std::string experimentConditionReadyKey_ = "ANA::Experiment::condition_received";

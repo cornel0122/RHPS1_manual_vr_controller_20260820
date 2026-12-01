@@ -26,6 +26,7 @@ void ViveHeadBridge::configure(const mc_rtc::Configuration & config)
   config("require_external_zero", requireExternalZero_);
   config("head_rotation_axis_mode", headRotationAxisMode_);
   config("head_pitch_gain", headPitchGain_);
+  config("resume_blend_duration", resumeBlendDuration_);
   config("use_experiment_delay", useExperimentDelay_);
   config("experiment_delay_key", experimentDelayKey_);
   config("experiment_session_key", experimentSessionKey_);
@@ -79,6 +80,11 @@ void ViveHeadBridge::start(mc_control::fsm::Controller & ctl)
                         }),
                         mc_rtc::gui::Label("Require external head zero", [this]() { return requireExternalZero_; }));
 
+  if(!ctl.datastore().has(holdKey_))
+  {
+    ctl.datastore().make<sva::PTransformd>(holdKey_, sva::PTransformd::Identity());
+  }
+
   if(!ctl.datastore().has(zeroRequestKey_))
   {
     // ViveHandBridge 在双手同时按复位键时会把这个标志置为 true。
@@ -118,12 +124,9 @@ bool ViveHeadBridge::run(mc_control::fsm::Controller & ctl)
       std::find(headControlModes_.begin(), headControlModes_.end(), controlMode) != headControlModes_.end();
   if(!trackingActive || !headControlAllowed)
   {
-    if(task_)
-    {
-      // Do not overwrite the pose while paused: the experiment-reset path may
-      // move this same task back to the recorded controller start pose.
-      task_->targetVel(sva::MotionVecd::Zero());
-    }
+    // 暂停 / 非头部控制模式：保持最后一次 HMD 指令（否则 ANA::HeadRetargeting 每周期写入的
+    // 启动姿态会把头拉回正前方）。实验复位期间 ViveHandBridge 同时更新 hold_target。
+    holdTarget(ctl);
     output("OK");
     return true;
   }
@@ -141,6 +144,8 @@ bool ViveHeadBridge::run(mc_control::fsm::Controller & ctl)
 
   if(!enable_ || !hasData_ || !task_)
   {
+    // HMD 数据暂时中断时同样保持，避免头突然转回正前方。
+    holdTarget(ctl);
     output("OK");
     return true;
   }
@@ -167,8 +172,7 @@ bool ViveHeadBridge::run(mc_control::fsm::Controller & ctl)
   {
     // 与模式 3 相同的组合方式与符号（纯左右 / 纯上下时完全一致）。
     target.rotation() = zeroRobot_.rotation() * waistRelativeHeadDelta();
-    task_->target(target);
-    task_->refVelB(sva::MotionVecd::Zero());
+    commandTarget(ctl, target);
     output("OK");
     return true;
   }
@@ -194,8 +198,7 @@ bool ViveHeadBridge::run(mc_control::fsm::Controller & ctl)
   {
     target.rotation() = correctedDelta * zeroRobot_.rotation();
   }
-  task_->target(target);
-  task_->refVelB(sva::MotionVecd::Zero());
+  commandTarget(ctl, target);
 
   output("OK");
   return true;
@@ -204,6 +207,10 @@ bool ViveHeadBridge::run(mc_control::fsm::Controller & ctl)
 void ViveHeadBridge::teardown(mc_control::fsm::Controller & ctl)
 {
   ctl.gui()->removeElements(this);
+  if(ctl.datastore().has(holdKey_))
+  {
+    ctl.datastore().remove(holdKey_);
+  }
   hmdSub_.reset();
   node_.reset();
   if(ownsRclcpp_)
@@ -444,6 +451,50 @@ Eigen::Matrix3d ViveHeadBridge::applyHeadRotationAxisMode(const Eigen::Matrix3d 
     return zeroRobotRotation * correctedLocalDelta * zeroRobotRotation.transpose();
   }
   return mappedDelta;
+}
+
+void ViveHeadBridge::holdTarget(mc_control::fsm::Controller & ctl)
+{
+  wasDriving_ = false;
+  resumeStart_ = -1.0;
+  if(!task_)
+  {
+    return;
+  }
+  if(holdValid_ && ctl.datastore().has(holdKey_))
+  {
+    task_->target(ctl.datastore().get<sva::PTransformd>(holdKey_));
+  }
+  task_->targetVel(sva::MotionVecd::Zero());
+}
+
+void ViveHeadBridge::commandTarget(mc_control::fsm::Controller & ctl, sva::PTransformd target)
+{
+  const bool haveHold = holdValid_ && ctl.datastore().has(holdKey_);
+  if(!wasDriving_ && haveHold && resumeBlendDuration_ > 0.0)
+  {
+    // 继续控制时从保持姿态平滑过渡到当前 HMD 指令，避免暂停期间转过头造成跳变。
+    resumeFrom_ = ctl.datastore().get<sva::PTransformd>(holdKey_);
+    resumeStart_ = now();
+  }
+  wasDriving_ = true;
+  if(resumeStart_ >= 0.0)
+  {
+    const double ratio = std::clamp((now() - resumeStart_) / resumeBlendDuration_, 0.0, 1.0);
+    const double smooth = ratio * ratio * (3.0 - 2.0 * ratio);
+    target = sva::interpolate(resumeFrom_, target, smooth);
+    if(ratio >= 1.0)
+    {
+      resumeStart_ = -1.0;
+    }
+  }
+  task_->target(target);
+  task_->refVelB(sva::MotionVecd::Zero());
+  if(ctl.datastore().has(holdKey_))
+  {
+    ctl.datastore().get<sva::PTransformd>(holdKey_) = target;
+    holdValid_ = true;
+  }
 }
 
 void ViveHeadBridge::setZero()
