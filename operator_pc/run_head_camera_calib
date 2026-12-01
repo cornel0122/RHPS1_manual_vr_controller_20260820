@@ -3,6 +3,7 @@
 #   ./run_head_camera_calib joints    # terminal 1: record joint angles (VIVE network, domain 200)
 #   ./run_head_camera_calib capture   # terminal 2: Enter = capture (needs run_zed_sdk_ros_bridge_local)
 #   ./run_head_camera_calib solve     # afterwards: click the tape in each image, solve, check images
+#   ./run_head_camera_calib measure   # with 'joints' running: Enter = YOLO objects -> position w.r.t. the feet
 # Session directory: $RHPS1_CALIB_DIR (default ~/rhps1_calib/head_camera_<today>).
 set -eo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,20 +16,24 @@ case "$MODE" in
     source "$ROOT_DIR/rhps1_ros_env.sh"
     exec python3 "$TOOL" joints --out "$SESSION" "$@"
     ;;
-  capture)
+  capture|measure)
     source /opt/ros/humble/setup.bash
     export ROS_DOMAIN_ID="${RHPS1_ZED_LOCAL_DOMAIN_ID:-201}"
     export RMW_IMPLEMENTATION="${RHPS1_ZED_LOCAL_RMW:-rmw_cyclonedds_cpp}"
     export ROS_LOCALHOST_ONLY=1
     unset ZENOH_SESSION_CONFIG_URI
     export CYCLONEDDS_URI="${CYCLONEDDS_URI:-file://$ROOT_DIR/config/cyclonedds_local_images.xml}"
-    exec python3 "$TOOL" capture --out "$SESSION" "$@"
+    if [[ "$MODE" == measure ]]; then
+      # YOLO26 needs the recogniser's venv (newer ultralytics)
+      source "${RTGR_PYTHON_ENV:-$HOME/luyisi/louis_rtrg/real-time-goal-recognition/louis_rtgr_env/bin/activate}"
+    fi
+    exec python3 "$TOOL" "$MODE" --out "$SESSION" "$@"
     ;;
   solve)
     exec python3 "$TOOL" solve --dir "$SESSION" "$@"
     ;;
   *)
-    echo "usage: $0 joints|capture|solve [options]   (session: $SESSION)" >&2
+    echo "usage: $0 joints|capture|solve|measure [options]   (session: $SESSION)" >&2
     exit 2
     ;;
 esac

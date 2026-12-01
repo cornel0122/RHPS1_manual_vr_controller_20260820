@@ -12,6 +12,8 @@ Run through ../run_head_camera_calib (it sets the right ROS environment for each
   joints   records /control/rhps1/joint_states (domain 200, Zenoh) to joints.jsonl with local wall time
   capture  Enter = save RGB + depth (median of the last frames) + camera intrinsics (domain 201)
   solve    click the tape in every capture, then solve and write result.txt + check images
+  measure  Enter = detect objects with YOLO (segmentation) and print their position relative to the
+           robot's feet (forward / left / height above the floor), with the calibrated and the old frame
 
 All files go to one session directory (default ~/rhps1_calib/head_camera_<date>).
 """
@@ -69,7 +71,8 @@ def cmd_joints(args):
                 return
             self.last = now
             self.count += 1
-            f.write(json.dumps({"t": now, "q": {j: pos[j] for j in CHAIN_JOINTS}}) + "\n")
+            # all joints (the measure command also needs the legs to find the floor)
+            f.write(json.dumps({"t": now, "q": {j: float(v) for j, v in pos.items()}}) + "\n")
             f.flush()
 
     rclpy.init()
@@ -437,6 +440,169 @@ def cmd_solve(args):
     print(f"\ncheck images: {out}  (green = clicked, red = new calibration, blue = current guess)")
 
 
+CALIBRATED = {"translation": [0.1062, 0.0284, 0.1147], "rpy": [0.0267, 0.1917, -0.0445]}  # 2026-12-01
+# green tape on the right wrist flange, solved together with the extrinsics (R_WRIST_Y_LINK frame)
+TAPE_OFFSET = [0.0282, 0.0246, -0.0663]
+SOLE_OFFSET = {"R_ANKLE_P_LINK": [0.015, -0.01, -0.097], "L_ANKLE_P_LINK": [0.015, 0.01, -0.097]}
+
+
+def feet_frame(urdf, q):
+    """Frame on the floor between the two foot centres: x forward, y left, z up (in the root frame)."""
+    centres, Rs = [], []
+    for link, off in SOLE_OFFSET.items():
+        R, p = urdf.pose(link, q)
+        centres.append(p + R @ np.array(off))
+        Rs.append(R)
+    origin = 0.5 * (centres[0] + centres[1])
+    z = Rs[0][:, 2] + Rs[1][:, 2]
+    z /= np.linalg.norm(z)
+    x = Rs[0][:, 0] + Rs[1][:, 0]
+    x -= z * (x @ z)
+    x /= np.linalg.norm(x)
+    return np.column_stack([x, np.cross(z, x), z]), origin
+
+
+def image_to_numpy(msg):
+    """sensor_msgs/Image (bgr8 / rgb8 / bgra8 / 32FC1) -> numpy, without cv_bridge (numpy 2 venv)."""
+    if msg.encoding == "32FC1":
+        a = np.frombuffer(bytes(msg.data), dtype=np.float32).reshape(msg.height, msg.step // 4)[:, :msg.width]
+        return a.copy()
+    ch = {"bgr8": 3, "rgb8": 3, "bgra8": 4, "rgba8": 4}[msg.encoding]
+    a = np.frombuffer(bytes(msg.data), dtype=np.uint8).reshape(msg.height, msg.step)[:, :msg.width * ch]
+    a = a.reshape(msg.height, msg.width, ch)
+    if msg.encoding.startswith("rgb"):
+        a = a[:, :, [2, 1, 0]]
+    return np.ascontiguousarray(a[:, :, :3])
+
+
+def cmd_measure(args):
+    import cv2
+    import rclpy
+    from rclpy.node import Node
+    from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+    from sensor_msgs.msg import CameraInfo, Image
+    from ultralytics import YOLO
+
+    model = YOLO(args.model)
+    urdf = Urdf(args.urdf)
+    os.makedirs(args.out, exist_ok=True)
+    joints_path = os.path.join(args.out, "joints.jsonl")
+
+    class Cam(Node):
+        def __init__(self):
+            super().__init__("rhps1_head_camera_measure")
+            qos = QoSProfile(depth=5, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
+            self.create_subscription(Image, args.rgb_topic, self.on_rgb, qos)
+            self.create_subscription(Image, args.depth_topic, self.on_depth, qos)
+            self.create_subscription(CameraInfo, args.info_topic, self.on_info, qos)
+            self.lock = threading.Lock()
+            self.rgb, self.depths, self.K = None, deque(maxlen=5), None
+
+        def on_rgb(self, m):
+            img = image_to_numpy(m)
+            with self.lock:
+                self.rgb = img
+
+        def on_depth(self, m):
+            d = image_to_numpy(m).astype(np.float32)
+            with self.lock:
+                self.depths.append(d)
+
+        def on_info(self, m):
+            with self.lock:
+                self.K = list(m.k)
+
+    def latest_joints():
+        with open(joints_path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(f.tell() - 20000, 0))
+            last = f.read().decode(errors="ignore").strip().splitlines()[-1]
+        s = json.loads(last)
+        return s["q"], time.time() - s["t"]
+
+    rclpy.init()
+    node = Cam()
+    threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
+    frames = {"calibrated": CALIBRATED, "old guess": CURRENT_GUESS}
+    print(f"Needs '{os.path.basename(__file__)} joints' running into {args.out}. Enter = measure, q + Enter = quit.",
+          flush=True)
+    n = 0
+    while True:
+        line = sys.stdin.readline()
+        if not line or line.strip().lower() == "q":
+            break
+        with node.lock:
+            rgb = None if node.rgb is None else node.rgb.copy()
+            depths = list(node.depths)
+            K = node.K
+        if rgb is None or not depths or K is None:
+            print("camera not ready", flush=True)
+            continue
+        try:
+            q, age = latest_joints()
+        except (OSError, IndexError, ValueError):
+            print(f"no joint samples in {joints_path}", flush=True)
+            continue
+        if age > 1.0:
+            print(f"joint samples are {age:.1f} s old - is the joints recorder running?", flush=True)
+            continue
+        missing = [j for j in CHAIN_JOINTS + ["R_ANKLE_P", "L_ANKLE_P"] if j not in q]
+        if missing:
+            print(f"joint sample lacks {missing} (restart the joints recorder with the new version)", flush=True)
+            continue
+        stack = np.stack(depths)
+        depth = np.nanmedian(np.where(np.isfinite(stack), stack, np.nan), axis=0)
+        Rh, ph = urdf.pose(HEAD_LINK, q)
+        Rf, pf = feet_frame(urdf, q)
+        Rw, pw = urdf.pose(urdf.child_of[WRIST_JOINT], q)
+        tape_root = Rw @ np.array(TAPE_OFFSET) + pw
+        res = model.predict(rgb, conf=args.conf, verbose=False)[0]
+        names = res.names
+        n += 1
+        vis = rgb.copy()
+        print(f"--- measurement {n}: {0 if res.masks is None else len(res.masks)} object(s); "
+              f"head yaw {math.degrees(q['HEAD_Y']):.1f}, pitch {math.degrees(q['HEAD_P']):.1f} deg", flush=True)
+        if res.masks is None:
+            continue
+        h, w = depth.shape
+        fx, fy, cx, cy = K[0], K[4], K[2], K[5]
+        for i, m in enumerate(res.masks.data.cpu().numpy()):
+            label = names[int(res.boxes.cls[i])]
+            if args.classes and label not in args.classes:
+                continue
+            mask = cv2.resize(m.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
+            mask = cv2.erode(mask.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+            vs, us = np.nonzero(mask)
+            z = depth[vs, us]
+            ok = np.isfinite(z) & (z > 0.1) & (z < 4.0)
+            if ok.sum() < 20:
+                print(f"  {label}: not enough depth", flush=True)
+                continue
+            zs, us_, vs_ = z[ok], us[ok], vs[ok]
+            # keep the front surface (drop background pixels that leak into the mask)
+            keep = zs <= np.percentile(zs, 60) + 0.03
+            pts = np.column_stack([(us_[keep] - cx) * zs[keep] / fx, (vs_[keep] - cy) * zs[keep] / fy, zs[keep]])
+            p_opt = np.median(pts, axis=0)
+            out = [f"  {label} ({float(res.boxes.conf[i]):.2f}): {p_opt[2]*100:.0f} cm from the camera"]
+            for tag, fr in frames.items():
+                Rc = rpy_matrix(fr["rpy"]) @ OPT_TO_BODY
+                p_head = Rc @ p_opt + np.array(fr["translation"])
+                p_root = Rh @ p_head + ph
+                p_feet = Rf.T @ (p_root - pf)
+                out.append(f"    [{tag:10s}] to the wrist tape {np.linalg.norm(p_root - tape_root)*100:6.1f} cm | "
+                           f"forward {p_feet[0]*100:6.1f} cm, left {p_feet[1]*100:6.1f} cm, "
+                           f"height above floor {p_feet[2]*100:6.1f} cm")
+            print("\n".join(out), flush=True)
+            x0, y0 = int(np.median(us_)), int(np.median(vs_))
+            vis[mask] = (0.5 * vis[mask] + 0.5 * np.array([0, 255, 0])).astype(np.uint8)
+            cv2.putText(vis, label, (x0, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+        path = os.path.join(args.out, f"measure_{n:02d}.png")
+        cv2.imwrite(path, vis)
+        print(f"  image: {path}", flush=True)
+    node.destroy_node()
+    rclpy.try_shutdown()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -456,8 +622,19 @@ def main():
     c.add_argument("--window", type=float, default=0.3, help="joint samples within +-window s of a capture")
     c.add_argument("--max-spread-deg", type=float, default=0.3)
     c.add_argument("--scale", type=float, default=2.0, help="click window zoom")
+    m = sub.add_parser("measure")
+    m.add_argument("--out", required=True)
+    m.add_argument("--urdf", default=DEFAULT_URDF)
+    m.add_argument("--model", default=os.path.expanduser(
+        "~/luyisi/cornel_rtrg/real-time-goal-recognition/models/yolo26s-seg.pt"))
+    m.add_argument("--conf", type=float, default=0.35)
+    m.add_argument("--classes", nargs="*", default=["bottle", "cup", "wine glass", "vase"],
+                   help="COCO class names to report (empty = all)")
+    m.add_argument("--rgb-topic", default="/rtgr/robot/head_camera/rgb/image_raw")
+    m.add_argument("--depth-topic", default="/rtgr/robot/head_camera/depth/image_raw")
+    m.add_argument("--info-topic", default="/rtgr/robot/head_camera/camera_info")
     args = ap.parse_args()
-    {"joints": cmd_joints, "capture": cmd_capture, "solve": cmd_solve}[args.cmd](args)
+    {"joints": cmd_joints, "capture": cmd_capture, "solve": cmd_solve, "measure": cmd_measure}[args.cmd](args)
 
 
 if __name__ == "__main__":
