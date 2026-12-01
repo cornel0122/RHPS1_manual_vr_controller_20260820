@@ -440,7 +440,9 @@ def cmd_solve(args):
     print(f"\ncheck images: {out}  (green = clicked, red = new calibration, blue = current guess)")
 
 
-CALIBRATED = {"translation": [0.1062, 0.0284, 0.1147], "rpy": [0.0267, 0.1917, -0.0445]}  # 2026-12-01
+# controller ZMiniCenter (ArUco calibration 2026-11-06) and the 2026-12-01 tape calibration
+CALIBRATED = {"translation": [0.0915, 0.0291, 0.1213], "rpy": [0.0038, 0.1759, 0.0009]}
+OURS_20261201 = {"translation": [0.1062, 0.0284, 0.1147], "rpy": [0.0267, 0.1917, -0.0445]}
 # green tape on the right wrist flange, solved together with the extrinsics (R_WRIST_Y_LINK frame)
 TAPE_OFFSET = [0.0282, 0.0246, -0.0663]
 SOLE_OFFSET = {"R_ANKLE_P_LINK": [0.015, -0.01, -0.097], "L_ANKLE_P_LINK": [0.015, 0.01, -0.097]}
@@ -523,7 +525,7 @@ def cmd_measure(args):
     rclpy.init()
     node = Cam()
     threading.Thread(target=rclpy.spin, args=(node,), daemon=True).start()
-    frames = {"calibrated": CALIBRATED, "old guess": CURRENT_GUESS}
+    frames = {"controller": CALIBRATED, "ours 12-01": OURS_20261201, "old guess": CURRENT_GUESS}
     print(f"Needs '{os.path.basename(__file__)} joints' running into {args.out}. Enter = measure, q + Enter = quit.",
           flush=True)
     n = 0

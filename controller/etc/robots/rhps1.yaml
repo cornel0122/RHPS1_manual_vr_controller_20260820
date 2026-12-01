@@ -113,15 +113,12 @@ robots:
     frames:
       - name: ZMiniCenter
         parent: HEAD_P_LINK
-        # Head ZED Mini, LEFT lens optical centre (the image used by the HMD and intent recognition),
-        # body axes (x forward, y left, z up). Calibrated 2026-12-01 on the real robot with
-        # operator_pc/run_head_camera_calib (tape on the right wrist, 11 captures, residual RMS 5 mm):
-        # 10.6 cm forward, 2.8 cm left, 11.5 cm above the neck pivot; tilted 11 deg down.
-        # Ruler check: lens 6 cm below the Azure Kinect lens, ~15 cm from the head pitch axis.
-        # The previous value [0.11, 0, 0.078] / pitch 0.436 (25 deg) was copied from HRP4CR.
+        # Head ZED Mini, left lens optical centre, body axes (x forward, y left, z up).
+        # ArUco hand-eye calibration (2026-11-06); cross-checked 2026-12-01 with operator_pc/run_head_camera_calib
+        # (16 mm / 3.2 deg apart). The previous value [0.11, 0, 0.078] / pitch 0.436 was copied from HRP4CR.
         X_p_f:
-          translation: [0.1062, 0.0284, 0.1147]
-          rotation: [0.0267, 0.1917, -0.0445]
+          translation: [0.0915, 0.0291, 0.1213]
+          rotation: [0.0038, 0.1759, 0.0009]
 
 states:
   ANA::JoystickControl:
