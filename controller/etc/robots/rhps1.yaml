@@ -400,8 +400,11 @@ states:
     # following with the right-hand-only setup as well.
     head_control_modes: ["both", "right"]
     require_external_zero: true
-    # 模式 3 以复位时的 HMD 局部坐标为基准，不依赖 SteamVR 房间朝向。
-    head_rotation_axis_mode: 3
+    # 模式 3 以复位时的 HMD 局部坐标为基准，不依赖 SteamVR 房间朝向（转身时头也跟着转）。
+    # 模式 4（2026-12-01 用户要求）：左右 = HMD 视线水平朝向变化减去 waist tracker 的转身角度，
+    # 上下 = HMD 视线仰角变化；符号与模式 3 相同。出问题时改回 3 即可。
+    head_rotation_axis_mode: 4
+    waist_topic: "/tracker_3"   # 与 ViveHandBridge 的 waist_topic 相同
     # 先保持一比一映射完成校准；RHPS1 的 HEAD_P 关节限位仍保持不变。
     head_pitch_gain: 1.00
     zero_request_key: "ANA::ViveHeadBridge::zero_request"

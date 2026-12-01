@@ -26,8 +26,12 @@ private:
   };
 
   void onHmd(const Tracker::SharedPtr msg);
+  void onWaist(const Tracker::SharedPtr msg);
   void syncExperimentInput(mc_control::fsm::Controller & ctl);
   void selectDelayedHmd();
+  bool selectDelayed(std::deque<TimedTracker> & history, Tracker & out) const;
+  // Mode 4: heading/elevation of the HMD view direction; yaw relative to the waist tracker.
+  Eigen::Matrix3d waistRelativeHeadDelta();
   double now() const;
   Eigen::Matrix3d viveRotation(const Tracker & msg) const;
   Eigen::Matrix3d mapRotationDeltaToRobot(const Eigen::Matrix3d & delta) const;
@@ -38,9 +42,11 @@ private:
 private:
   std::shared_ptr<rclcpp::Node> node_;
   rclcpp::Subscription<Tracker>::SharedPtr hmdSub_;
+  rclcpp::Subscription<Tracker>::SharedPtr waistSub_;
   bool ownsRclcpp_ = false;
 
   std::string topic_ = "/hmd";
+  std::string waistTopic_ = "/tracker_3";
   std::string taskName_ = "ANA::HeadRetargetingTask";
   std::string zeroRequestKey_ = "ANA::ViveHeadBridge::zero_request";
   std::string experimentDelayKey_ = "ANA::Experiment::input_delay";
@@ -51,6 +57,17 @@ private:
 
   Tracker latest_;
   std::deque<TimedTracker> history_;
+  Tracker latestWaist_;
+  std::deque<TimedTracker> waistHistory_;
+  bool hasWaistData_ = false;
+  // Mode 4 zero references (VIVE world, Y up).
+  bool waistZeroValid_ = false;
+  Eigen::Quaterniond zeroWaist_ = Eigen::Quaterniond::Identity();
+  double zeroHeading_ = 0.0;
+  double zeroElevation_ = 0.0;
+  double headYawCmd_ = 0.0;
+  double headPitchCmd_ = 0.0;
+  double waistYawDelta_ = 0.0;
   bool hasData_ = false;
   bool zeroed_ = false;
   bool useExperimentDelay_ = false;

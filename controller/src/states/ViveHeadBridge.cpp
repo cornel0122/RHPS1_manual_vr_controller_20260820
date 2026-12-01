@@ -7,9 +7,18 @@
 #include <algorithm>
 #include <cmath>
 
+namespace
+{
+double wrapAngle(double a)
+{
+  return std::atan2(std::sin(a), std::cos(a));
+}
+} // namespace
+
 void ViveHeadBridge::configure(const mc_rtc::Configuration & config)
 {
   config("topic", topic_);
+  config("waist_topic", waistTopic_);
   config("task", taskName_);
   config("enable", enable_);
   config("head_control_modes", headControlModes_);
@@ -36,6 +45,12 @@ void ViveHeadBridge::start(mc_control::fsm::Controller & ctl)
   node_ = std::make_shared<rclcpp::Node>("ana_vive_head_bridge");
   // 头显在 ViveSimpleInterface 里按 tracker 消息发布，这里只取旋转来控制机器人头部。
   hmdSub_ = node_->create_subscription<Tracker>(topic_, 10, [this](const Tracker::SharedPtr msg) { onHmd(msg); });
+  if(headRotationAxisMode_ == 4)
+  {
+    // 模式 4：头部左右相对 waist tracker（转身时头不跟着转），上下取 HMD 视线仰角。
+    waistSub_ =
+        node_->create_subscription<Tracker>(waistTopic_, 10, [this](const Tracker::SharedPtr msg) { onWaist(msg); });
+  }
 
   if(ctl.datastore().has(taskName_))
   {
@@ -53,6 +68,11 @@ void ViveHeadBridge::start(mc_control::fsm::Controller & ctl)
                                               [this]() { enable_ = !enable_; }),
                         mc_rtc::gui::Label("HMD data", [this]() { return hasData_; }),
                         mc_rtc::gui::Label("HMD zeroed", [this]() { return zeroed_; }),
+                        mc_rtc::gui::Label("Head waist data (mode 4)", [this]() { return hasWaistData_; }),
+                        mc_rtc::gui::Label("Head yaw/pitch cmd [deg]", [this]() {
+                          return std::to_string(static_cast<int>(std::lround(headYawCmd_ * 180.0 / M_PI))) + " / "
+                                 + std::to_string(static_cast<int>(std::lround(headPitchCmd_ * 180.0 / M_PI)));
+                        }),
                         mc_rtc::gui::Label("HMD input delay [s]", [this]() { return inputDelay_; }),
                         mc_rtc::gui::Label("HMD experiment session", [this]() -> const std::string & {
                           return experimentSessionId_;
@@ -67,6 +87,13 @@ void ViveHeadBridge::start(mc_control::fsm::Controller & ctl)
   }
 
   mc_rtc::log::success("[{}] Subscribed to {}", name(), topic_);
+  if(waistSub_)
+  {
+    mc_rtc::log::success("[{}] Mode 4: head yaw relative to waist tracker {}", name(), waistTopic_);
+  }
+  ctl.logger().addLogEntry(name() + "_head-yaw-cmd-rad", this, [this]() { return headYawCmd_; });
+  ctl.logger().addLogEntry(name() + "_head-pitch-cmd-rad", this, [this]() { return headPitchCmd_; });
+  ctl.logger().addLogEntry(name() + "_waist-yaw-delta-rad", this, [this]() { return waistYawDelta_; });
   mc_rtc::log::info("[{}] Head rotation axis mode: {}", name(), headRotationAxisMode_);
   mc_rtc::log::info("[{}] Head pitch gain: {}", name(), headPitchGain_);
   ctl.logger().addLogEntry(name() + "_experiment_input-delay-s", this, [this]() { return inputDelay_; });
@@ -136,6 +163,15 @@ bool ViveHeadBridge::run(mc_control::fsm::Controller & ctl)
   }
 
   sva::PTransformd target = zeroRobot_;
+  if(headRotationAxisMode_ == 4)
+  {
+    // 与模式 3 相同的组合方式与符号（纯左右 / 纯上下时完全一致）。
+    target.rotation() = zeroRobot_.rotation() * waistRelativeHeadDelta();
+    task_->target(target);
+    task_->refVelB(sva::MotionVecd::Zero());
+    output("OK");
+    return true;
+  }
   const Eigen::Matrix3d currentHmd = viveRotation(latest_);
   // 模式 3 在按下复位时的 HMD 局部坐标中计算相对旋转，不再依赖房间朝向。
   Eigen::Matrix3d delta;
@@ -189,6 +225,19 @@ void ViveHeadBridge::onHmd(const Tracker::SharedPtr msg)
   }
 }
 
+void ViveHeadBridge::onWaist(const Tracker::SharedPtr msg)
+{
+  if(useExperimentDelay_)
+  {
+    waistHistory_.push_back({now(), *msg});
+  }
+  else
+  {
+    latestWaist_ = *msg;
+    hasWaistData_ = msg->pose_is_valid;
+  }
+}
+
 void ViveHeadBridge::syncExperimentInput(mc_control::fsm::Controller & ctl)
 {
   if(!useExperimentDelay_)
@@ -221,6 +270,8 @@ void ViveHeadBridge::syncExperimentInput(mc_control::fsm::Controller & ctl)
   experimentSessionId_ = requestedSession;
   history_.clear();
   hasData_ = false;
+  waistHistory_.clear();
+  hasWaistData_ = false;
 
   if(newSession)
   {
@@ -243,44 +294,53 @@ void ViveHeadBridge::syncExperimentInput(mc_control::fsm::Controller & ctl)
                     name(), experimentSessionId_, inputDelay_);
 }
 
-void ViveHeadBridge::selectDelayedHmd()
+bool ViveHeadBridge::selectDelayed(std::deque<TimedTracker> & history, Tracker & out) const
 {
-  if(!useExperimentDelay_ || !experimentConditionReady_ || history_.empty())
-  {
-    return;
-  }
-
   if(inputDelay_ <= 0.0)
   {
-    latest_ = history_.back().msg;
-    hasData_ = latest_.pose_is_valid;
-    while(history_.size() > 1)
+    out = history.back().msg;
+    while(history.size() > 1)
     {
-      history_.pop_front();
+      history.pop_front();
     }
-    return;
+    return out.pose_is_valid;
   }
 
   const double targetTime = now() - inputDelay_;
-  while(history_.size() > 1 && history_[1].time <= targetTime)
+  while(history.size() > 1 && history[1].time <= targetTime)
   {
-    history_.pop_front();
+    history.pop_front();
   }
 
-  if(history_.front().time <= targetTime)
+  bool valid = false;
+  if(history.front().time <= targetTime)
   {
-    latest_ = history_.front().msg;
-    hasData_ = latest_.pose_is_valid;
-  }
-  else
-  {
-    hasData_ = false;
+    out = history.front().msg;
+    valid = out.pose_is_valid;
   }
 
   const double oldestUseful = now() - (inputDelay_ + 2.0);
-  while(history_.size() > 1 && history_.front().time < oldestUseful)
+  while(history.size() > 1 && history.front().time < oldestUseful)
   {
-    history_.pop_front();
+    history.pop_front();
+  }
+  return valid;
+}
+
+void ViveHeadBridge::selectDelayedHmd()
+{
+  if(!useExperimentDelay_ || !experimentConditionReady_)
+  {
+    return;
+  }
+  // HMD 与 waist 使用同一延迟，保证“相对 waist”在延迟条件下也一致。
+  if(!history_.empty())
+  {
+    hasData_ = selectDelayed(history_, latest_);
+  }
+  if(!waistHistory_.empty())
+  {
+    hasWaistData_ = selectDelayed(waistHistory_, latestWaist_);
   }
 }
 
@@ -298,6 +358,45 @@ Eigen::Matrix3d ViveHeadBridge::viveRotation(const Tracker & msg) const
       static_cast<double>(msg.pose_matrix[8]), static_cast<double>(msg.pose_matrix[9]),
       static_cast<double>(msg.pose_matrix[10]);
   return r;
+}
+
+Eigen::Matrix3d ViveHeadBridge::waistRelativeHeadDelta()
+{
+  // VIVE TrackingUniverseStanding：世界 Y 朝上；HMD 局部 -Z 为视线方向。
+  const Eigen::Matrix3d hmd = viveRotation(latest_);
+  const Eigen::Vector3d view = -hmd.col(2);
+  const double horizontal = std::hypot(view.x(), view.z());
+  const double elevation = std::atan2(view.y(), horizontal);
+
+  if(hasWaistData_)
+  {
+    const Eigen::Quaterniond waist(viveRotation(latestWaist_));
+    if(!waistZeroValid_)
+    {
+      // 复位时还没有 waist 数据：以第一次收到的 waist 姿态为零点。
+      zeroWaist_ = waist;
+      waistZeroValid_ = true;
+      mc_rtc::log::warning("[{}] Waist tracker zeroed after the HMD zero", name());
+    }
+    // waist 自复位以来在世界坐标中的旋转，取绕竖直轴的分量（swing-twist），与 tracker 安装方向无关。
+    const Eigen::Quaterniond rel = waist * zeroWaist_.conjugate();
+    waistYawDelta_ = wrapAngle(2.0 * std::atan2(rel.y(), rel.w()));
+  }
+  // waist 暂时无数据时保持上一次的补偿值。
+
+  if(horizontal > 0.2)
+  {
+    // 视线接近竖直（约 78° 以上）时水平朝向不可靠，保持上一次的 yaw。
+    const double heading = std::atan2(-view.x(), -view.z()); // 向左转为正
+    headYawCmd_ = wrapAngle(wrapAngle(heading - zeroHeading_) - waistYawDelta_);
+  }
+  headPitchCmd_ = (elevation - zeroElevation_) * headPitchGain_; // 抬头为正
+
+  // 符号与模式 3 一致：纯 yaw → Rz(-yaw)，纯 pitch → Ry(pitch)。先 pitch 后 yaw 的组合
+  // 在 zeroRobot_.rotation() * delta 的写法下对应“绕竖直轴转头 + 绕转后的水平轴点头”（云台式）。
+  return (Eigen::AngleAxisd(headPitchCmd_, Eigen::Vector3d::UnitY())
+          * Eigen::AngleAxisd(-headYawCmd_, Eigen::Vector3d::UnitZ()))
+      .toRotationMatrix();
 }
 
 Eigen::Matrix3d ViveHeadBridge::mapRotationDeltaToRobot(const Eigen::Matrix3d & delta) const
@@ -357,6 +456,17 @@ void ViveHeadBridge::setZero()
   zeroHmd_ = viveRotation(latest_);
   zeroRobot_ = task_->target();
   zeroed_ = true;
+  const Eigen::Vector3d view = -zeroHmd_.col(2);
+  zeroHeading_ = std::atan2(-view.x(), -view.z());
+  zeroElevation_ = std::atan2(view.y(), std::hypot(view.x(), view.z()));
+  waistZeroValid_ = hasWaistData_;
+  if(hasWaistData_)
+  {
+    zeroWaist_ = Eigen::Quaterniond(viveRotation(latestWaist_));
+  }
+  headYawCmd_ = 0.0;
+  headPitchCmd_ = 0.0;
+  waistYawDelta_ = 0.0;
   mc_rtc::log::success("[{}] Zeroed HMD/head orientation", name());
 }
 
