@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Head ZED Mini extrinsic calibration with a tape mark on the right wrist (see tools/head_camera_calib.py).
+#   ./run_head_camera_calib joints    # terminal 1: record joint angles (VIVE network, domain 200)
+#   ./run_head_camera_calib capture   # terminal 2: Enter = capture (needs run_zed_sdk_ros_bridge_local)
+#   ./run_head_camera_calib solve     # afterwards: click the tape in each image, solve, check images
+# Session directory: $RHPS1_CALIB_DIR (default ~/rhps1_calib/head_camera_<today>).
+set -eo pipefail
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SESSION="${RHPS1_CALIB_DIR:-$HOME/rhps1_calib/head_camera_$(date +%Y%m%d)}"
+MODE="${1:-}"
+shift || true
+TOOL="$ROOT_DIR/tools/head_camera_calib.py"
+case "$MODE" in
+  joints)
+    source "$ROOT_DIR/rhps1_ros_env.sh"
+    exec python3 "$TOOL" joints --out "$SESSION" "$@"
+    ;;
+  capture)
+    source /opt/ros/humble/setup.bash
+    export ROS_DOMAIN_ID="${RHPS1_ZED_LOCAL_DOMAIN_ID:-201}"
+    export RMW_IMPLEMENTATION="${RHPS1_ZED_LOCAL_RMW:-rmw_cyclonedds_cpp}"
+    export ROS_LOCALHOST_ONLY=1
+    unset ZENOH_SESSION_CONFIG_URI
+    export CYCLONEDDS_URI="${CYCLONEDDS_URI:-file://$ROOT_DIR/config/cyclonedds_local_images.xml}"
+    exec python3 "$TOOL" capture --out "$SESSION" "$@"
+    ;;
+  solve)
+    exec python3 "$TOOL" solve --dir "$SESSION" "$@"
+    ;;
+  *)
+    echo "usage: $0 joints|capture|solve [options]   (session: $SESSION)" >&2
+    exit 2
+    ;;
+esac
