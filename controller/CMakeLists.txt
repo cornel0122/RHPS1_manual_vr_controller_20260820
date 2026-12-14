@@ -59,6 +59,7 @@ set(AVATAR_GRIPPER_CONTROL_MODE "analog_trigger")
 set(AVATAR_GRASP_NOTIFICATION_INPUT "grip")
 set(AVATAR_GRIPPER_OPEN_VALUE "1.0")
 set(AVATAR_GRIPPER_CLOSED_VALUE "0.0")
+set(AVATAR_GRIPPER_VMAX_PERCENT "0.25")
 set(AVATAR_LEFT_HAND_ORIENTATION_OFFSET_RPY_DEG "0.0, 0.0, 0.0")
 set(AVATAR_RIGHT_HAND_ORIENTATION_OFFSET_RPY_DEG "0.0, 0.0, 0.0")
 set(AVATAR_HAND_ORIENTATION_CALIBRATION_GUI "false")
@@ -169,6 +170,7 @@ set(AVATAR_GRASP_NOTIFICATION_INPUT "grip")
 # Also flips the built-in A/B/C/D closure direction, which uses the same pair.
 set(AVATAR_GRIPPER_OPEN_VALUE "0.0")
 set(AVATAR_GRIPPER_CLOSED_VALUE "1.0")
+set(AVATAR_GRIPPER_VMAX_PERCENT "0.05")
 # LEAP Hand visual/kinematic frames are rotated by 90 degrees around their
 # local blue (+Z) axis relative to the calibrated anatomical hand frame.
 # The left hand uses Rz(-90 deg). The mirrored right-hand mounting needs the

@@ -1183,7 +1183,8 @@ states:
       threshold: 8
       iter: 8
       release: 0
-      vmaxPercent: 0.05
+      # Sake2 0.25 (mc_rtc default; 0.05 took 5-6 s to close on 2026-12-14), LEAP 0.05.
+      vmaxPercent: @AVATAR_GRIPPER_VMAX_PERCENT@
     # RViz-only LEAP grasp editor. Sliders never command hardware directly;
     # APPLY SLOWLY interpolates from the measured pose over these durations.
     leap_tuning_apply_duration: 5.0
