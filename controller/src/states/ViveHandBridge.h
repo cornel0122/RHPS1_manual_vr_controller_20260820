@@ -100,6 +100,15 @@ private:
     bool ringProgressInitialized = false;
     double ringProgress = 0.0;
     std::vector<double> ringCommandQ;
+    // Sake2 contact hold: when the encoder stays behind the command on the open side and has
+    // stopped moving, the object blocks the fingers. The target is then kept just past the
+    // contact instead of following the trigger inwards (the Dynamixel otherwise stalls at its
+    // torque limit until its overload protection cuts the torque).
+    bool contactHold = false;
+    double contactHoldQ = 0.0;
+    double contactLagTime = 0.0;
+    double contactLagStartEncQ = 0.0;
+    int gripperEncoderIndex = -2; // -2 unresolved, -1 unavailable
     Eigen::Vector3d zeroVive = Eigen::Vector3d::Zero();
     Eigen::Matrix3d zeroRotation = Eigen::Matrix3d::Identity();
     sva::PTransformd zeroRobot = sva::PTransformd::Identity();
@@ -229,6 +238,13 @@ private:
   void addRightArmTuningGui(mc_control::fsm::Controller & ctl);
   void addRightArmTuningLogs(mc_control::fsm::Controller & ctl);
   void updateGrippers(mc_control::fsm::Controller & ctl);
+  bool sakeContactHoldActive() const;
+  // Returns true when it has commanded the gripper itself (contact hold engaged).
+  bool updateSakeContactHold(mc_control::fsm::Controller & ctl,
+                             HandState & hand,
+                             mc_control::Gripper & gripper,
+                             double opening,
+                             const std::string & side);
   void publishAdhesionCommand();
   void publishGraspEvent(const std::string & hand, const std::string & event, double triggerValue);
   void updateAnalogGraspState(HandState & hand, const std::string & side);
@@ -400,6 +416,12 @@ private:
   int gripperSafetyIterations_ = 8;
   double gripperSafetyReleaseDeg_ = 0.0;
   double gripperSafetyVmaxPercent_ = 0.05;
+  bool sakeContactHoldEnabled_ = true;
+  double sakeContactHoldThresholdDeg_ = 8.0;
+  double sakeContactHoldLagTime_ = 0.1;
+  double sakeContactHoldStallMotionDeg_ = 1.0;
+  double sakeContactHoldSqueezeDeg_ = 3.0;
+  double sakeContactHoldReleaseHysteresis_ = 0.05;
   double adhesionOpenValue_ = 0.0;
   double adhesionClosedValue_ = 0.01;
   std::string gripperControlMode_ = "toggle_grip";

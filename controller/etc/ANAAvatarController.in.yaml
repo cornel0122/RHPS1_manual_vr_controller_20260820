@@ -1185,6 +1185,18 @@ states:
       release: 0
       # Sake2 0.25 (mc_rtc default; 0.05 took 5-6 s to close on 2026-12-14), LEAP 0.05.
       vmaxPercent: @AVATAR_GRIPPER_VMAX_PERCENT@
+    # Sake2 only: once the fingers are blocked (encoder more open than the command by threshold_deg and
+    # moving less than stall_motion_deg for lag_time s), hold squeeze_deg past the contact instead of
+    # pushing on with the trigger; release when the trigger opens beyond the held position.
+    # Guards against the Dynamixel overload shutdown seen on 2026-12-14. Only the first servo of each
+    # hand is measured by sake_gripper_controller, so the second finger pair is protected indirectly.
+    sake_contact_hold:
+      enabled: true
+      threshold_deg: 8
+      lag_time: 0.1
+      stall_motion_deg: 1.0
+      squeeze_deg: 3
+      release_hysteresis: 0.05
     # RViz-only LEAP grasp editor. Sliders never command hardware directly;
     # APPLY SLOWLY interpolates from the measured pose over these durations.
     leap_tuning_apply_duration: 5.0

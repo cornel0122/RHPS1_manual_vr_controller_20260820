@@ -376,6 +376,21 @@ void ViveHandBridge::configure(const mc_rtc::Configuration & config)
   }
   gripperSafetyIterations_ = std::max(1, gripperSafetyIterations_);
   gripperSafetyVmaxPercent_ = std::clamp(gripperSafetyVmaxPercent_, 0.0, 1.0);
+  if(config.has("sake_contact_hold"))
+  {
+    const auto hold = config("sake_contact_hold");
+    hold("enabled", sakeContactHoldEnabled_);
+    hold("threshold_deg", sakeContactHoldThresholdDeg_);
+    hold("lag_time", sakeContactHoldLagTime_);
+    hold("stall_motion_deg", sakeContactHoldStallMotionDeg_);
+    hold("squeeze_deg", sakeContactHoldSqueezeDeg_);
+    hold("release_hysteresis", sakeContactHoldReleaseHysteresis_);
+  }
+  sakeContactHoldThresholdDeg_ = std::max(0.5, sakeContactHoldThresholdDeg_);
+  sakeContactHoldLagTime_ = std::max(0.0, sakeContactHoldLagTime_);
+  sakeContactHoldStallMotionDeg_ = std::max(0.0, sakeContactHoldStallMotionDeg_);
+  sakeContactHoldSqueezeDeg_ = std::max(0.0, sakeContactHoldSqueezeDeg_);
+  sakeContactHoldReleaseHysteresis_ = std::clamp(sakeContactHoldReleaseHysteresis_, 0.0, 0.5);
   config("adhesion_open_value", adhesionOpenValue_);
   config("adhesion_closed_value", adhesionClosedValue_);
 }
@@ -472,6 +487,13 @@ void ViveHandBridge::start(mc_control::fsm::Controller & ctl)
     };
     if(leftEnabled()) { prepareGripper(left_, leftGripper_, leftGripperJoint_, "left"); }
     if(rightEnabled()) { prepareGripper(right_, rightGripper_, rightGripperJoint_, "right"); }
+    if(sakeContactHoldActive())
+    {
+      mc_rtc::log::info("[{}] Sake2 contact hold: threshold={:.1f}deg, lag_time={:.2f}s, squeeze={:.1f}deg", name(),
+                        sakeContactHoldThresholdDeg_, sakeContactHoldLagTime_, sakeContactHoldSqueezeDeg_);
+      ctl.logger().addLogEntry(name() + "_left_contact_hold", this, [this]() { return left_.contactHold; });
+      ctl.logger().addLogEntry(name() + "_right_contact_hold", this, [this]() { return right_.contactHold; });
+    }
   }
 
   // The RViz-only tuning tools are deliberately limited to the physical LEAP
@@ -3969,6 +3991,8 @@ void ViveHandBridge::updateGrippers(mc_control::fsm::Controller & ctl)
       // The next ring activation starts again from the measured hand pose.
       hand.ringCommandQ.clear();
       hand.ringProgressInitialized = false;
+      hand.contactHold = false;
+      hand.contactLagTime = 0.0;
       return;
     }
     auto & gripper = ctl.robot().gripper(gripperName);
@@ -3979,10 +4003,96 @@ void ViveHandBridge::updateGrippers(mc_control::fsm::Controller & ctl)
     }
     const double opening = gripperControlMode_ == "analog_trigger" ? analogGripperOpening(hand)
                                                                     : (hand.gripperClosed ? closedValue_ : openValue_);
+    if(sakeContactHoldActive()
+       && updateSakeContactHold(ctl, hand, gripper, opening, &hand == &right_ ? "right" : "left"))
+    {
+      return;
+    }
     gripper.setTargetOpening(opening);
   };
   if(leftEnabled()) { update(left_, leftGripper_); }
   if(rightEnabled()) { update(right_, rightGripper_); }
+}
+
+bool ViveHandBridge::sakeContactHoldActive() const
+{
+  return sakeContactHoldEnabled_ && controlGrippers_ && gripperProfile_ == "sake2"
+         && gripperControlMode_ == "analog_trigger";
+}
+
+bool ViveHandBridge::updateSakeContactHold(mc_control::fsm::Controller & ctl,
+                                           HandState & hand,
+                                           mc_control::Gripper & gripper,
+                                           double opening,
+                                           const std::string & side)
+{
+  const auto & active = gripper.activeJoints();
+  const auto & encoders = ctl.robot().encoderValues();
+  if(active.size() != 1) { return false; }
+  if(hand.gripperEncoderIndex == -2)
+  {
+    const auto & order = ctl.robot().refJointOrder();
+    const auto it = std::find(order.begin(), order.end(), active[0]);
+    hand.gripperEncoderIndex = it == order.end() ? -1 : static_cast<int>(std::distance(order.begin(), it));
+  }
+  if(hand.gripperEncoderIndex < 0 || static_cast<size_t>(hand.gripperEncoderIndex) >= encoders.size())
+  {
+    hand.contactHold = false;
+    hand.contactLagTime = 0.0;
+    return false;
+  }
+  const double encQ = encoders[static_cast<size_t>(hand.gripperEncoderIndex)];
+  // mc_rtc opening grows with q unless the gripper limits are reversed.
+  const double openDirQ = gripper.reversed() ? -1.0 : 1.0;
+
+  if(hand.contactHold)
+  {
+    // Release only once the trigger asks for a more open hand than the held contact,
+    // so the gripper never pushes back into the object while unlatching.
+    const auto commanded = gripper.curOpening();
+    const double heldOpening = commanded.empty() ? 0.0 : commanded[0];
+    if(opening > heldOpening + sakeContactHoldReleaseHysteresis_)
+    {
+      hand.contactHold = false;
+      hand.contactLagTime = 0.0;
+      mc_rtc::log::info("[{}] {} gripper contact hold released (trigger opening {:.2f})", name(), side, opening);
+      return false;
+    }
+    gripper.setTargetQ(std::vector<double>{hand.contactHoldQ});
+    return true;
+  }
+
+  const auto cmd = gripper.curPosition();
+  if(cmd.empty()) { return false; }
+  // Positive lag: the measured fingers are more open than the command (blocked while closing).
+  const double lag = (encQ - cmd[0]) * openDirQ;
+  if(lag > mc_rtc::constants::toRad(sakeContactHoldThresholdDeg_))
+  {
+    if(hand.contactLagTime == 0.0) { hand.contactLagStartEncQ = encQ; }
+    hand.contactLagTime += ctl.timeStep;
+    const double closingMotion = (hand.contactLagStartEncQ - encQ) * openDirQ;
+    if(closingMotion > mc_rtc::constants::toRad(sakeContactHoldStallMotionDeg_))
+    {
+      // Still closing freely, only slower than the command: restart the window.
+      hand.contactLagTime = ctl.timeStep;
+      hand.contactLagStartEncQ = encQ;
+    }
+    else if(hand.contactLagTime >= sakeContactHoldLagTime_)
+    {
+      hand.contactHold = true;
+      hand.contactHoldQ = encQ - openDirQ * mc_rtc::constants::toRad(sakeContactHoldSqueezeDeg_);
+      mc_rtc::log::info("[{}] {} gripper contact hold: encoder {:.1f} deg, command {:.1f} deg, holding {:.1f} deg",
+                        name(), side, mc_rtc::constants::toDeg(encQ), mc_rtc::constants::toDeg(cmd[0]),
+                        mc_rtc::constants::toDeg(hand.contactHoldQ));
+      gripper.setTargetQ(std::vector<double>{hand.contactHoldQ});
+      return true;
+    }
+  }
+  else
+  {
+    hand.contactLagTime = 0.0;
+  }
+  return false;
 }
 
 void ViveHandBridge::publishAdhesionCommand()
