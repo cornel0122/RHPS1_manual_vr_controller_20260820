@@ -956,6 +956,129 @@ states:
       - [ANA::PrepareRHPS1LiftHands, OK, ANA::PrepareRHPS1ReachHands, Auto]
       - [ANA::PrepareRHPS1ReachHands, OK, ANA::PrepareRHPS1SettleHands, Auto]
 
+  # RHPS1 启动划臂：双手从身体两侧向外、向上张开（夹爪水平朝外），再保持高度
+  # 水平向前划到桌面上方（夹爪转为水平朝前），最后小幅下降。目标点相对 BODY，
+  # 不依赖世界坐标原点；只动手臂关节。高度按 MuJoCo 桌面（BODY 上方约 0.12 m）
+  # 留出约 15 cm 余量，实际桌子更高时需要整体上调 z。
+  ANA::SweepLeftHandOut:
+    base: MetaTasks
+    tasks:
+      HandTrajectory:
+        name: SweepLeftHandOutTrajectory
+        type: bspline_trajectory
+        frame: LeftHandSupportPlate
+        stiffness: 60.0
+        duration: 3.5
+        weight: 100
+        dimWeight: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        activeJoints: [
+          L_SHOULDER_P, L_SHOULDER_R, L_SHOULDER_Y,
+          L_ELBOW_P, L_ELBOW_Y,
+          L_WRIST_R, L_WRIST_Y]
+        completion:
+          timeElapsed: true
+        targetFrame:
+          robot: rhps1
+          frame: BODY
+          translation: [0.0, 0.62, 0.30]
+          rotation: [0.0, -1.57, 1.57]
+          controlPoints:
+            - [0.0, 0.60, 0.0]
+
+  ANA::SweepRightHandOut:
+    base: ANA::SweepLeftHandOut
+    tasks:
+      HandTrajectory:
+        name: SweepRightHandOutTrajectory
+        frame: RightHandSupportPlate
+        activeJoints: [
+          R_SHOULDER_P, R_SHOULDER_R, R_SHOULDER_Y,
+          R_ELBOW_P, R_ELBOW_Y,
+          R_WRIST_R, R_WRIST_Y]
+        targetFrame:
+          robot: rhps1
+          frame: BODY
+          translation: [0.0, -0.62, 0.30]
+          rotation: [0.0, -1.57, -1.57]
+          controlPoints:
+            - [0.0, -0.60, 0.0]
+
+  ANA::SweepHandsOut:
+    base: Parallel
+    states: [ANA::SweepLeftHandOut, ANA::SweepRightHandOut]
+
+  ANA::SweepLeftHandForward:
+    base: ANA::SweepLeftHandOut
+    tasks:
+      HandTrajectory:
+        name: SweepLeftHandForwardTrajectory
+        dimWeight: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        duration: 3.5
+        targetFrame:
+          robot: rhps1
+          frame: BODY
+          translation: [0.32, 0.27, 0.28]
+          rotation: [0.0, -1.57, 0.0]
+          controlPoints:
+            - [0.25, 0.55, 0.30]
+
+  ANA::SweepRightHandForward:
+    base: ANA::SweepRightHandOut
+    tasks:
+      HandTrajectory:
+        name: SweepRightHandForwardTrajectory
+        dimWeight: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        duration: 3.5
+        targetFrame:
+          robot: rhps1
+          frame: BODY
+          translation: [0.32, -0.27, 0.28]
+          rotation: [0.0, -1.57, 0.0]
+          controlPoints:
+            - [0.25, -0.55, 0.30]
+
+  ANA::SweepHandsForward:
+    base: Parallel
+    states: [ANA::SweepLeftHandForward, ANA::SweepRightHandForward]
+
+  ANA::SweepLeftHandSettle:
+    base: ANA::SweepLeftHandOut
+    tasks:
+      HandTrajectory:
+        name: SweepLeftHandSettleTrajectory
+        dimWeight: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        duration: 2.0
+        targetFrame:
+          robot: rhps1
+          frame: BODY
+          translation: [0.32, 0.27, 0.26]
+          rotation: [0.0, -1.57, 0.0]
+          controlPoints: []
+
+  ANA::SweepRightHandSettle:
+    base: ANA::SweepRightHandOut
+    tasks:
+      HandTrajectory:
+        name: SweepRightHandSettleTrajectory
+        dimWeight: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        duration: 2.0
+        targetFrame:
+          robot: rhps1
+          frame: BODY
+          translation: [0.32, -0.27, 0.26]
+          rotation: [0.0, -1.57, 0.0]
+          controlPoints: []
+
+  ANA::SweepHandsSettle:
+    base: Parallel
+    states: [ANA::SweepLeftHandSettle, ANA::SweepRightHandSettle]
+
+  ANA::SweepHandsOverTable:
+    base: Meta
+    transitions:
+      - [ANA::SweepHandsOut, OK, ANA::SweepHandsForward, Auto]
+      - [ANA::SweepHandsForward, OK, ANA::SweepHandsSettle, Auto]
+
   ANA::ROSPublisherState:
     base: ROSPublisherState
     UnityInitPoseTopic: "/mc_rtc_init_pose_unity"
@@ -1292,6 +1415,15 @@ states:
 
   # 四个实验条件都运行 Cornel 意图识别并记录结果。条件 1/3 由下方
   # SharedAutonomy 的硬门控阻止任何辅助输出，条件 2/4 才允许辅助进入 QP。
+  # 静默共享自主：只运行意图识别并记录，不写辅助数据、不改变机器人动作。
+  # 发布相机位姿与手部点（Vive 人工目标）供 Operator PC 上的识别器使用，限频 30 Hz。
+  ANA::IntentRecognitionBridgeShadow:
+    base: ANA::IntentRecognitionBridge
+    enabled: true
+    backend: "cornel"
+    write_assistance_datastore: false
+    robot_inputs_rate: 30.0
+
   ANA::IntentRecognitionBridgeExperiment:
     base: ANA::IntentRecognitionBridge
     enabled: true
@@ -1319,6 +1451,7 @@ states:
     # 启动时先保持四个 task；双手 menu 短按开始/继续，运行中双手长按暂停。
     # 暂停/继续保持 direct waist-relative 映射，不建立新的手部零点。
     - ANA::ViveHandBridgeManual
+@AVATAR_MANUAL_EXTRA_STATES@
 
   Avatar::Retargetting::Experiment:
     base: Parallel
@@ -1378,7 +1511,7 @@ states:
   ANA::ManualDemoFSM:
     base: Meta
     transitions:
-      - [Pause, OK, Avatar::Retargetting::Manual, Auto]
+@AVATAR_MANUAL_FSM_TRANSITIONS@
     configs:
       Pause:
         duration: 2

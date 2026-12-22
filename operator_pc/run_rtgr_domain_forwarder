@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Forward the intent-recognition topics between the robot domain (200, zenoh) and the
+# local image domain (201, CycloneDDS, localhost only). See rtgr_domain_forwarder.py.
+# Ctrl-C stops both sides.
+set -eo pipefail
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+robot_side() {
+  source "$ROOT_DIR/rhps1_ros_env.sh"
+  exec python3 "$ROOT_DIR/rtgr_domain_forwarder.py" --side robot "$@"
+}
+
+local_side() {
+  source /opt/ros/humble/setup.bash
+  export ROS_DOMAIN_ID="${RHPS1_ZED_LOCAL_DOMAIN_ID:-201}"
+  export RMW_IMPLEMENTATION="${RHPS1_ZED_LOCAL_RMW:-rmw_cyclonedds_cpp}"
+  export ROS_LOCALHOST_ONLY=1
+  unset ZENOH_SESSION_CONFIG_URI
+  exec python3 "$ROOT_DIR/rtgr_domain_forwarder.py" --side local "$@"
+}
+
+(robot_side "$@") &
+ROBOT_PID=$!
+(local_side "$@") &
+LOCAL_PID=$!
+trap 'kill $ROBOT_PID $LOCAL_PID 2>/dev/null; wait' INT TERM EXIT
+wait -n $ROBOT_PID $LOCAL_PID

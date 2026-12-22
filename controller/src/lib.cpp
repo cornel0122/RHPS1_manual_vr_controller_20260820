@@ -7,6 +7,8 @@ extern "C"
   {
     CONTROLLER_CHECK_VERSION("ANAAvatarControllerRHPS1CornelVive")
     names = {"ANAAvatarControllerRHPS1CornelVive_manual",
+             "ANAAvatarControllerRHPS1CornelVive_manual_sweep",
+             "ANAAvatarControllerRHPS1CornelVive_manual_shadow",
              "ANAAvatarControllerRHPS1CornelVive_experiment",
              "ANAAvatarControllerRHPS1CornelVive_leap_manual",
              "ANAAvatarControllerRHPS1CornelVive_leap_experiment"};
@@ -28,6 +30,8 @@ extern "C"
                                                           const mc_control::Configuration & conf)
   {
     if(name == "ANAAvatarControllerRHPS1CornelVive_manual"
+       || name == "ANAAvatarControllerRHPS1CornelVive_manual_sweep"
+       || name == "ANAAvatarControllerRHPS1CornelVive_manual_shadow"
        || name == "ANAAvatarControllerRHPS1CornelVive_experiment"
        || name == "ANAAvatarControllerRHPS1CornelVive_leap_manual"
        || name == "ANAAvatarControllerRHPS1CornelVive_leap_experiment")

@@ -54,6 +54,7 @@ void IntentRecognitionBridge::configure(const mc_rtc::Configuration & config)
   config("right_robot_hand_frame", rightRobotHandFrame_);
   config("hand_input_source", handInputSource_);
   config("publish_robot_inputs", publishRobotInputs_);
+  config("robot_inputs_rate", robotInputsRate_);
   config("use_robot_camera_transform", useRobotCameraTransform_);
   config("robot_camera_frame", robotCameraFrame_);
   config("camera_optical_frame_id", cameraOpticalFrameId_);
@@ -677,6 +678,16 @@ void IntentRecognitionBridge::publishRobotInputs(mc_control::fsm::Controller & c
   if(!publishRobotInputs_ || !node_ || !observedRobot.hasFrame(robotCameraFrame_))
   {
     return;
+  }
+
+  if(robotInputsRate_ > 0.0)
+  {
+    const double now = node_->now().seconds();
+    if(lastRobotInputsPublish_ >= 0.0 && now - lastRobotInputsPublish_ < 1.0 / robotInputsRate_)
+    {
+      return;
+    }
+    lastRobotInputsPublish_ = now;
   }
 
   const auto & X_0_camera = observedRobot.frame(robotCameraFrame_).position();

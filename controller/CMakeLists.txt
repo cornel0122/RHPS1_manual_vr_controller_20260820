@@ -63,6 +63,11 @@ set(AVATAR_GRIPPER_VMAX_PERCENT "0.25")
 set(AVATAR_LEFT_HAND_ORIENTATION_OFFSET_RPY_DEG "0.0, 0.0, 0.0")
 set(AVATAR_RIGHT_HAND_ORIENTATION_OFFSET_RPY_DEG "0.0, 0.0, 0.0")
 set(AVATAR_HAND_ORIENTATION_CALIBRATION_GUI "false")
+# 纯手动 FSM 的默认跳转：Pause 后直接进入遥操作。
+set(AVATAR_MANUAL_FSM_TRANSITIONS
+    "      - [Pause, OK, Avatar::Retargetting::Manual, Auto]")
+# 纯手动遥操作中额外并行的状态（默认无）。
+set(AVATAR_MANUAL_EXTRA_STATES "")
 
 # The local calibration launcher deliberately uses the plugin-free manual
 # controller even though its RobotModule contains LEAP Hands. This option lets
@@ -114,6 +119,27 @@ configure_file(etc/ANAAvatarController.in.yaml
                "${CMAKE_CURRENT_BINARY_DIR}/etc/${PROJECT_NAME}_manual.yaml")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/etc/${PROJECT_NAME}_manual.yaml"
         DESTINATION "${MC_CONTROLLER_INSTALL_PREFIX}/etc")
+
+# 与纯手动版本相同，只在进入遥操作前加一段启动划臂：
+# 双手从身体两侧抬到桌面以上，再水平向前划到桌面上方。
+# Strict：Pause 结束后等待 GUI（FSM/ANA::ManualDemoFSM）的 "Start next state"
+# 才开始划臂；不需要时可用 "Force transition" 直接进入 Avatar::Retargetting::Manual。
+set(AVATAR_MANUAL_FSM_TRANSITIONS
+    "      - [Pause, OK, ANA::SweepHandsOverTable, Strict]\n      - [ANA::SweepHandsOverTable, OK, Avatar::Retargetting::Manual, Auto]")
+configure_file(etc/ANAAvatarController.in.yaml
+               "${CMAKE_CURRENT_BINARY_DIR}/etc/${PROJECT_NAME}_manual_sweep.yaml")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/etc/${PROJECT_NAME}_manual_sweep.yaml"
+        DESTINATION "${MC_CONTROLLER_INSTALL_PREFIX}/etc")
+
+# 在启动划臂版本基础上加入静默共享自主：意图识别桥只监视、记录，不写辅助数据。
+set(AVATAR_MANUAL_EXTRA_STATES "    - ANA::IntentRecognitionBridgeShadow")
+configure_file(etc/ANAAvatarController.in.yaml
+               "${CMAKE_CURRENT_BINARY_DIR}/etc/${PROJECT_NAME}_manual_shadow.yaml")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/etc/${PROJECT_NAME}_manual_shadow.yaml"
+        DESTINATION "${MC_CONTROLLER_INSTALL_PREFIX}/etc")
+set(AVATAR_MANUAL_EXTRA_STATES "")
+set(AVATAR_MANUAL_FSM_TRANSITIONS
+    "      - [Pause, OK, Avatar::Retargetting::Manual, Auto]")
 
 # Restore the Sake2 defaults before generating the remaining non-LEAP variants.
 set(AVATAR_LEFT_HAND_ORIENTATION_OFFSET_RPY_DEG "0.0, 0.0, 0.0")
@@ -218,7 +244,7 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/etc/${PROJECT_NAME}_leap_experiment.y
         DESTINATION "${MC_CONTROLLER_INSTALL_PREFIX}/etc")
 
 # 本机安装的 ISMPC 接口早于工程师分支；当前融合只构建实际需要的 LIPM 与无行走版本。
-set(VARIANTS lipm manual experiment none leap_manual leap_experiment)
+set(VARIANTS lipm manual manual_sweep manual_shadow experiment none leap_manual leap_experiment)
 set(ROBOTS rhps1 hrp4j hrp4cr hrp4)
 foreach(VARIANT ${VARIANTS})
   if(${VARIANT} STREQUAL "lipm")

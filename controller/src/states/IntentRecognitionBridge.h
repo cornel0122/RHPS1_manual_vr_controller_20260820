@@ -83,6 +83,9 @@ private:
   bool warnedUnsafeFrame_ = false;
   bool warnedParse_ = false;
   bool publishRobotInputs_ = true;
+  // 机器人输入（相机位姿、手部点）的发布频率上限；0 = 每个控制周期都发。
+  double robotInputsRate_ = 0.0;
+  double lastRobotInputsPublish_ = -1.0;
   bool useRobotCameraTransform_ = true;
   bool primaryOnlyAssistance_ = true;
   bool mapPrimaryToGuillaumeGrab_ = true;
