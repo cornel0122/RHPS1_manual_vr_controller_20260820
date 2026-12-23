@@ -106,6 +106,8 @@ private:
     // torque limit until its overload protection cuts the torque).
     bool contactHold = false;
     double contactHoldQ = 0.0;
+    // Last contact-hold state reported on the grasp event topic.
+    bool contactHoldReported = false;
     double contactLagTime = 0.0;
     double contactLagStartEncQ = 0.0;
     int gripperEncoderIndex = -2; // -2 unresolved, -1 unavailable

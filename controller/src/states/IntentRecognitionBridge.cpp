@@ -61,6 +61,8 @@ void IntentRecognitionBridge::configure(const mc_rtc::Configuration & config)
   config("camera_pose_topic", cameraPoseTopic_);
   config("left_hand_camera_topic", leftHandCameraTopic_);
   config("right_hand_camera_topic", rightHandCameraTopic_);
+  config("right_hand_actual_camera_topic", rightHandActualCameraTopic_);
+  config("virtual_hand_offset", virtualHandOffset_);
   config("primary_only_assistance", primaryOnlyAssistance_);
   config("primary_assistance_actions", primaryAssistanceActions_);
   config("map_primary_to_guillaume_grab", mapPrimaryToGuillaumeGrab_);
@@ -145,6 +147,7 @@ void IntentRecognitionBridge::start(mc_control::fsm::Controller & ctl)
     robotConfig("left_robot_hand_frame", leftRobotHandFrame_);
     robotConfig("right_robot_hand_frame", rightRobotHandFrame_);
     robotConfig("robot_camera_frame", robotCameraFrame_);
+    robotConfig("virtual_hand_offset", virtualHandOffset_);
   }
 
   status_ = enabled_ ? "waiting" : "disabled";
@@ -226,9 +229,15 @@ void IntentRecognitionBridge::start(mc_control::fsm::Controller & ctl)
         node_->create_publisher<geometry_msgs::msg::PointStamped>(leftHandCameraTopic_, 5);
     rightHandCameraPub_ =
         node_->create_publisher<geometry_msgs::msg::PointStamped>(rightHandCameraTopic_, 5);
+    if(!rightHandActualCameraTopic_.empty())
+    {
+      rightHandActualCameraPub_ =
+          node_->create_publisher<geometry_msgs::msg::PointStamped>(rightHandActualCameraTopic_, 5);
+    }
   }
   mc_rtc::log::success("[{}] {} 后端已订阅右手 {}、左手 {}", name(), backendName_, topic_, leftTopic_);
-  mc_rtc::log::info("[{}] Cornel 手部意图输入来源：{}", name(), handInputSource_);
+  mc_rtc::log::info("[{}] Cornel 手部意图输入来源：{}，假想手偏移（手部 frame）= [{:.3f}, {:.3f}, {:.3f}] m", name(),
+                    handInputSource_, virtualHandOffset_.x(), virtualHandOffset_.y(), virtualHandOffset_.z());
 }
 
 bool IntentRecognitionBridge::run(mc_control::fsm::Controller & ctl)
@@ -334,6 +343,7 @@ void IntentRecognitionBridge::teardown(mc_control::fsm::Controller & ctl)
   cameraPosePub_.reset();
   leftHandCameraPub_.reset();
   rightHandCameraPub_.reset();
+  rightHandActualCameraPub_.reset();
   node_.reset();
   if(ownsRclcpp_)
   {
@@ -714,6 +724,21 @@ void IntentRecognitionBridge::publishRobotInputs(mc_control::fsm::Controller & c
     cameraPosePub_->publish(pose);
   }
 
+  // sva 的 rotation() 是世界姿态的转置。
+  const auto virtualHand = [this](const sva::PTransformd & X) -> Eigen::Vector3d {
+    return X.translation() + X.rotation().transpose() * virtualHandOffset_;
+  };
+  const auto publishPoint = [&](const Eigen::Vector3d & pointWorld,
+                                const rclcpp::Publisher<geometry_msgs::msg::PointStamped>::SharedPtr & publisher) {
+    const Eigen::Vector3d point = worldToCameraOptical(ctl, pointWorld);
+    geometry_msgs::msg::PointStamped msg;
+    msg.header.stamp = stamp;
+    msg.header.frame_id = cameraOpticalFrameId_;
+    msg.point.x = point.x();
+    msg.point.y = point.y();
+    msg.point.z = point.z();
+    publisher->publish(msg);
+  };
   const auto publishHand = [&](const std::string & robotFrame,
                                const std::string & taskKey,
                                const rclcpp::Publisher<geometry_msgs::msg::PointStamped>::SharedPtr & publisher) {
@@ -730,36 +755,33 @@ void IntentRecognitionBridge::publishRobotInputs(mc_control::fsm::Controller & c
       // 这样共享自主造成的机器人运动不会反过来生成新的意图 landmark。
       const auto & task =
           ctl.datastore().get<std::shared_ptr<mc_tasks::ForceConstrainedTransformTask>>(taskKey);
-      pointWorld = task->target().translation();
+      pointWorld = virtualHand(task->target());
     }
     else if(observedRobot.hasFrame(robotFrame))
     {
       // 保留机器人实际手部位置作为旧实验和故障回退路径。
-      pointWorld = observedRobot.frame(robotFrame).position().translation();
+      pointWorld = virtualHand(observedRobot.frame(robotFrame).position());
     }
     else if(ctl.datastore().has(taskKey))
     {
       const auto & task =
           ctl.datastore().get<std::shared_ptr<mc_tasks::ForceConstrainedTransformTask>>(taskKey);
-      pointWorld = task->target().translation();
+      pointWorld = virtualHand(task->target());
     }
     else
     {
       return;
     }
-
-    const Eigen::Vector3d point = worldToCameraOptical(ctl, pointWorld);
-    geometry_msgs::msg::PointStamped msg;
-    msg.header.stamp = stamp;
-    msg.header.frame_id = cameraOpticalFrameId_;
-    msg.point.x = point.x();
-    msg.point.y = point.y();
-    msg.point.z = point.z();
-    publisher->publish(msg);
+    publishPoint(pointWorld, publisher);
   };
 
   publishHand(leftRobotHandFrame_, leftTaskKey_, leftHandCameraPub_);
   publishHand(rightRobotHandFrame_, rightTaskKey_, rightHandCameraPub_);
+  if(rightHandActualCameraPub_ && observedRobot.hasFrame(rightRobotHandFrame_))
+  {
+    // 实测支撑板中心（不加假想手偏移）：与图像中的实际夹具对比即可看出相机位姿误差。
+    publishPoint(observedRobot.frame(rightRobotHandFrame_).position().translation(), rightHandActualCameraPub_);
+  }
 }
 
 Eigen::Vector3d IntentRecognitionBridge::cameraOpticalToWorld(
@@ -818,7 +840,8 @@ void IntentRecognitionBridge::updateHandPositions(mc_control::fsm::Controller & 
   {
     const auto & task =
         ctl.datastore().get<std::shared_ptr<mc_tasks::ForceConstrainedTransformTask>>(rightTaskKey_);
-    const auto p = task->target().translation();
+    const Eigen::Vector3d p =
+        task->target().translation() + task->target().rotation().transpose() * virtualHandOffset_;
     hands[0] = p.x();
     hands[1] = p.y();
     hands[2] = p.z();
@@ -832,7 +855,8 @@ void IntentRecognitionBridge::updateHandPositions(mc_control::fsm::Controller & 
   {
     const auto & task =
         ctl.datastore().get<std::shared_ptr<mc_tasks::ForceConstrainedTransformTask>>(leftTaskKey_);
-    const auto p = task->target().translation();
+    const Eigen::Vector3d p =
+        task->target().translation() + task->target().rotation().transpose() * virtualHandOffset_;
     hands[3] = p.x();
     hands[4] = p.y();
     hands[5] = p.z();

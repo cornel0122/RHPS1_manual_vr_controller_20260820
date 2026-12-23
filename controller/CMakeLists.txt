@@ -66,6 +66,9 @@ set(AVATAR_HAND_ORIENTATION_CALIBRATION_GUI "false")
 # 纯手动 FSM 的默认跳转：Pause 后直接进入遥操作。
 set(AVATAR_MANUAL_FSM_TRANSITIONS
     "      - [Pause, OK, Avatar::Retargetting::Manual, Auto]")
+# 共享自主的假想手：支撑板局部坐标中的偏移 [m]（RHPS1 夹具沿 -Z 伸出）。
+# 意图识别桥（手部点）与共享自主（被拉向目标的点）共用这一个值。占位值，待真机实测。
+set(AVATAR_VIRTUAL_HAND_OFFSET "0.0, 0.0, -0.10")
 # 纯手动遥操作中额外并行的状态（默认无）。
 set(AVATAR_MANUAL_EXTRA_STATES "")
 
@@ -136,6 +139,13 @@ set(AVATAR_MANUAL_EXTRA_STATES "    - ANA::IntentRecognitionBridgeShadow")
 configure_file(etc/ANAAvatarController.in.yaml
                "${CMAKE_CURRENT_BINARY_DIR}/etc/${PROJECT_NAME}_manual_shadow.yaml")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/etc/${PROJECT_NAME}_manual_shadow.yaml"
+        DESTINATION "${MC_CONTROLLER_INSTALL_PREFIX}/etc")
+# 在启动划臂版本基础上加入单手（右手）共享自主：意图识别桥写辅助数据，右手辅助生效。
+set(AVATAR_MANUAL_EXTRA_STATES
+    "    - ANA::IntentRecognitionBridgeAssist\n    - ANA::SharedAutonomyRightHandAssist")
+configure_file(etc/ANAAvatarController.in.yaml
+               "${CMAKE_CURRENT_BINARY_DIR}/etc/${PROJECT_NAME}_manual_assist.yaml")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/etc/${PROJECT_NAME}_manual_assist.yaml"
         DESTINATION "${MC_CONTROLLER_INSTALL_PREFIX}/etc")
 set(AVATAR_MANUAL_EXTRA_STATES "")
 set(AVATAR_MANUAL_FSM_TRANSITIONS
@@ -244,7 +254,7 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/etc/${PROJECT_NAME}_leap_experiment.y
         DESTINATION "${MC_CONTROLLER_INSTALL_PREFIX}/etc")
 
 # 本机安装的 ISMPC 接口早于工程师分支；当前融合只构建实际需要的 LIPM 与无行走版本。
-set(VARIANTS lipm manual manual_sweep manual_shadow experiment none leap_manual leap_experiment)
+set(VARIANTS lipm manual manual_sweep manual_shadow manual_assist experiment none leap_manual leap_experiment)
 set(ROBOTS rhps1 hrp4j hrp4cr hrp4)
 foreach(VARIANT ${VARIANTS})
   if(${VARIANT} STREQUAL "lipm")

@@ -33,6 +33,8 @@ TOPICS = [
     ("/rtgr/robot/camera_pose", "geometry_msgs/msg/PoseStamped", "up"),
     ("/rtgr/robot/right_hand_point_camera", "geometry_msgs/msg/PointStamped", "up"),
     ("/rtgr/robot/left_hand_point_camera", "geometry_msgs/msg/PointStamped", "up"),
+    ("/rtgr/robot/right_hand_actual_point_camera", "geometry_msgs/msg/PointStamped", "up"),
+    ("/rtgr/operator/grasp_events", "std_msgs/msg/String", "up"),
     ("/goal_beliefs", "std_msgs/msg/String", "down"),
     ("/left_goal_beliefs", "std_msgs/msg/String", "down"),
 ]

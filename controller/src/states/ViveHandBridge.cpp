@@ -4012,6 +4012,17 @@ void ViveHandBridge::updateGrippers(mc_control::fsm::Controller & ctl)
   };
   if(leftEnabled()) { update(left_, leftGripper_); }
   if(rightEnabled()) { update(right_, rightGripper_); }
+  // A contact hold means the fingers stopped on an object: report it so the intent
+  // recogniser can mark the grasp without the notify button.
+  auto report = [this](HandState & hand, const std::string & side)
+  {
+    if(hand.contactHold == hand.contactHoldReported) { return; }
+    hand.contactHoldReported = hand.contactHold;
+    publishGraspEvent(side, hand.contactHold ? "contact_hold" : "contact_release",
+                      std::clamp(static_cast<double>(hand.latest.trigger), 0.0, 1.0));
+  };
+  report(left_, "left");
+  report(right_, "right");
 }
 
 bool ViveHandBridge::sakeContactHoldActive() const

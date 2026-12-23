@@ -105,6 +105,11 @@ private:
   std::string cameraPoseTopic_ = "/rtgr/robot/camera_pose";
   std::string leftHandCameraTopic_ = "/rtgr/robot/left_hand_point_camera";
   std::string rightHandCameraTopic_ = "/rtgr/robot/right_hand_point_camera";
+  // 机器人实测（realRobot FK）右手支撑板中心，供识别端画第二种颜色的点、反向校对相机位置。
+  std::string rightHandActualCameraTopic_ = "/rtgr/robot/right_hand_actual_point_camera";
+  // 假想手：手部 frame 局部坐标中的偏移，手部点 = frame 位置 + R * offset。零 = frame 本身。
+  // 必须与 SharedAutonomy 的 virtual_hand_offset 一致（YAML 中由同一个 CMake 变量生成）。
+  Eigen::Vector3d virtualHandOffset_ = Eigen::Vector3d::Zero();
   std::vector<std::string> acceptedFrames_ = {"robot_world", "world", "BODY"};
   std::vector<std::string> primaryAssistanceActions_ = {"approach_or_grab", "grab"};
   std::vector<std::string> assistanceObjectAllowlist_ = {
@@ -143,4 +148,5 @@ private:
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr cameraPosePub_;
   rclcpp::Publisher<geometry_msgs::msg::PointStamped>::SharedPtr leftHandCameraPub_;
   rclcpp::Publisher<geometry_msgs::msg::PointStamped>::SharedPtr rightHandCameraPub_;
+  rclcpp::Publisher<geometry_msgs::msg::PointStamped>::SharedPtr rightHandActualCameraPub_;
 };

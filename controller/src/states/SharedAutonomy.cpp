@@ -41,6 +41,19 @@ void SharedAutonomy::configure(const mc_rtc::Configuration & config)
     }
   }
   assistOffsetMaxSpeed_ = std::max(0.0, assistOffsetMaxSpeed_);
+  if(config.has("orientation_assist"))
+  {
+    const auto o = config("orientation_assist");
+    o("enabled", orientationAssist_);
+    o("hand_axis", orientationHandAxis_);
+    o("max_angular_speed", orientationMaxSpeed_);
+    o("max_angle", orientationMaxAngle_);
+    o("freeze_distance", orientationFreezeDistance_);
+  }
+  if(orientationHandAxis_.norm() < 1e-9) { orientationHandAxis_ = Eigen::Vector3d(0.0, 0.0, -1.0); }
+  orientationHandAxis_.normalize();
+  orientationMaxSpeed_ = std::max(0.0, orientationMaxSpeed_);
+  orientationMaxAngle_ = std::clamp(orientationMaxAngle_, 0.0, M_PI);
   config("overwritten_Task", overwritten_Task);
   config("translationStiffness", stiffness_);
   config("orientationStiffness", stiffnessOrientationTask_);
@@ -89,13 +102,76 @@ void SharedAutonomy::readHumanTarget(mc_control::fsm::Controller & ctl)
   humanTarget_ = unchangedSinceOurWrite ? lastHumanTarget_ : current;
   lastHumanTarget_ = humanTarget_;
   humanTargetPosition_ = humanTarget_.translation();
+  humanVirtualHand_ = virtualHandPoint(humanTarget_);
 }
 
-void SharedAutonomy::applyAssistOffset(mc_control::fsm::Controller & ctl, const Eigen::Vector3d & desiredOffset)
+Eigen::Vector3d SharedAutonomy::virtualHandPoint(const sva::PTransformd & X) const
+{
+  // sva stores the transpose of the world orientation.
+  return X.translation() + X.rotation().transpose() * virtualHandOffset_;
+}
+
+namespace
+{
+// Move a rotation towards another one by at most maxStep [rad].
+Eigen::Quaterniond stepRotation(const Eigen::Quaterniond & from, const Eigen::Quaterniond & to, double maxStep)
+{
+  const double angle = from.angularDistance(to);
+  if(!std::isfinite(angle)) { return Eigen::Quaterniond::Identity(); }
+  if(angle <= maxStep || angle < 1e-12) { return to; }
+  return from.slerp(maxStep / angle, to).normalized();
+}
+
+double rotationAngle(const Eigen::Quaterniond & q)
+{
+  return Eigen::Quaterniond::Identity().angularDistance(q);
+}
+} // namespace
+
+Eigen::Quaterniond SharedAutonomy::desiredAssistRotation(const Eigen::Vector3d & goal, double a)
+{
+  orientationFrozen_ = false;
+  if(!orientationAssist_ || a <= 0.0)
+  {
+    fullRotationValid_ = false;
+    return Eigen::Quaterniond::Identity();
+  }
+  if(fullRotationGoal_ != currentGoalNameLog_)
+  {
+    fullRotationValid_ = false;
+    fullRotationGoal_ = currentGoalNameLog_;
+  }
+  const Eigen::Vector3d toGoal = goal - humanVirtualHand_;
+  if(toGoal.norm() > orientationFreezeDistance_)
+  {
+    const Eigen::Vector3d axis = humanTarget_.rotation().transpose() * orientationHandAxis_;
+    Eigen::Quaterniond full = Eigen::Quaterniond::FromTwoVectors(axis, toGoal.normalized());
+    const double angle = rotationAngle(full);
+    if(!std::isfinite(angle)) { full = Eigen::Quaterniond::Identity(); }
+    else if(angle > orientationMaxAngle_)
+    {
+      full = Eigen::Quaterniond::Identity().slerp(orientationMaxAngle_ / angle, full);
+    }
+    fullRotation_ = full.normalized();
+    fullRotationValid_ = true;
+  }
+  else
+  {
+    orientationFrozen_ = true;
+  }
+  if(!fullRotationValid_) { return Eigen::Quaterniond::Identity(); }
+  return Eigen::Quaterniond::Identity().slerp(std::clamp(a, 0.0, 1.0), fullRotation_).normalized();
+}
+
+void SharedAutonomy::applyAssistOffset(mc_control::fsm::Controller & ctl,
+                                       const Eigen::Vector3d & desiredOffset,
+                                       const Eigen::Quaterniond & desiredRotation)
 {
   if(!singleTargetBlending_ || !ctl.datastore().has(overwritten_Task))
   {
     assistOffset_.setZero();
+    assistRotation_.setIdentity();
+    assistAngle_ = 0.0;
     lastWrittenValid_ = false;
     return;
   }
@@ -106,24 +182,37 @@ void SharedAutonomy::applyAssistOffset(mc_control::fsm::Controller & ctl, const 
   const double maxStep = assistOffsetMaxSpeed_ * ctl.timeStep;
   if(delta.norm() > maxStep) { delta *= maxStep / delta.norm(); }
   assistOffset_ += delta;
-  if(desiredOffset.norm() < 1e-9 && assistOffset_.norm() < 1e-6)
+  assistRotation_ = stepRotation(assistRotation_, desiredRotation, orientationMaxSpeed_ * ctl.timeStep);
+  assistAngle_ = rotationAngle(assistRotation_);
+  if(desiredOffset.norm() < 1e-9 && assistOffset_.norm() < 1e-6 && rotationAngle(desiredRotation) < 1e-9
+     && assistAngle_ < 1e-6)
   {
     // Nothing to apply: leave the operator's target in the task untouched.
     assistOffset_.setZero();
+    assistRotation_.setIdentity();
+    assistAngle_ = 0.0;
     blendedTargetPosition_ = humanTargetPosition_;
+    blendedVirtualHand_ = humanVirtualHand_;
     lastWrittenValid_ = false;
     return;
   }
   auto & task = ctl.datastore().get<std::shared_ptr<mc_tasks::ForceConstrainedTransformTask>>(overwritten_Task);
-  sva::PTransformd blended = humanTarget_;
-  blended.translation() += assistOffset_;
+  // The virtual hand moves by the offset; the rotation turns the hand about the virtual
+  // hand, so the plate is placed at p_cmd - R_cmd * virtualHandOffset_.
+  const Eigen::Matrix3d humanRotation = humanTarget_.rotation().transpose();
+  const Eigen::Matrix3d blendedRotation = assistRotation_.toRotationMatrix() * humanRotation;
+  blendedVirtualHand_ = humanVirtualHand_ + assistOffset_;
+  const sva::PTransformd blended(Eigen::Matrix3d(blendedRotation.transpose()),
+                                 Eigen::Vector3d(blendedVirtualHand_ - blendedRotation * virtualHandOffset_));
   blendedTargetPosition_ = blended.translation();
   task->target(blended);
   lastWrittenTarget_ = blended;
   lastWrittenValid_ = true;
 }
 
-void SharedAutonomy::commandAssist(mc_control::fsm::Controller & ctl, const Eigen::Vector3d & desiredOffset)
+void SharedAutonomy::commandAssist(mc_control::fsm::Controller & ctl,
+                                   const Eigen::Vector3d & desiredOffset,
+                                   const Eigen::Quaterniond & desiredRotation)
 {
   if(shadow_)
   {
@@ -133,12 +222,16 @@ void SharedAutonomy::commandAssist(mc_control::fsm::Controller & ctl, const Eige
     const double maxStep = assistOffsetMaxSpeed_ * ctl.timeStep;
     if(delta.norm() > maxStep) { delta *= maxStep / delta.norm(); }
     computedOffset_ += delta;
-    applyAssistOffset(ctl, Eigen::Vector3d::Zero());
+    computedRotation_ = stepRotation(computedRotation_, desiredRotation, orientationMaxSpeed_ * ctl.timeStep);
+    computedAngle_ = rotationAngle(computedRotation_);
+    applyAssistOffset(ctl, Eigen::Vector3d::Zero(), Eigen::Quaterniond::Identity());
   }
   else
   {
-    applyAssistOffset(ctl, desiredOffset);
+    applyAssistOffset(ctl, desiredOffset, desiredRotation);
     computedOffset_ = assistOffset_;
+    computedRotation_ = assistRotation_;
+    computedAngle_ = assistAngle_;
   }
 }
 
@@ -174,6 +267,22 @@ void SharedAutonomy::addExperimentLogs(mc_control::fsm::Controller & ctl)
   ctl.logger().addLogEntry(prefix + "assist-offset", this, [this]() -> const Eigen::Vector3d & { return assistOffset_; });
   ctl.logger().addLogEntry(prefix + "computed-offset", this,
                            [this]() -> const Eigen::Vector3d & { return computedOffset_; });
+  ctl.logger().addLogEntry(prefix + "human-virtual-hand", this,
+                           [this]() -> const Eigen::Vector3d & { return humanVirtualHand_; });
+  ctl.logger().addLogEntry(prefix + "blended-virtual-hand", this,
+                           [this]() -> const Eigen::Vector3d & { return blendedVirtualHand_; });
+  ctl.logger().addLogEntry(prefix + "virtual-hand-offset", this,
+                           [this]() -> const Eigen::Vector3d & { return virtualHandOffset_; });
+  ctl.logger().addLogEntry(prefix + "orientation-assist-enabled", this, [this]() { return orientationAssist_; });
+  ctl.logger().addLogEntry(prefix + "assist-rotation-angle", this, [this]() { return assistAngle_; });
+  ctl.logger().addLogEntry(prefix + "computed-rotation-angle", this, [this]() { return computedAngle_; });
+  ctl.logger().addLogEntry(prefix + "assist-rotation", this, [this]() -> const Eigen::Quaterniond & {
+    return assistRotation_;
+  });
+  ctl.logger().addLogEntry(prefix + "computed-rotation", this, [this]() -> const Eigen::Quaterniond & {
+    return computedRotation_;
+  });
+  ctl.logger().addLogEntry(prefix + "orientation-frozen", this, [this]() { return orientationFrozen_; });
   ctl.logger().addLogEntry(prefix + "shadow", this, [this]() { return shadow_; });
   ctl.logger().addLogEntry(prefix + "apply-assistance", this, [this]() { return applyAssistance_; });
   ctl.logger().addLogEntry(prefix + "data-ready", this, [this]() { return dataReady_; });
@@ -244,6 +353,7 @@ void SharedAutonomy::start(mc_control::fsm::Controller & ctl)
   rConfig("target_frame", target_frame_);
   rConfig("activeJoints", activeJoints_);
   rConfig("body_frame_relative_pose", X_body_frame);
+  rConfig("virtual_hand_offset", virtualHandOffset_);
   arm_Task = overwritten_Task + "::active";
   overwritten_Task += "Task";
   ctl.datastore().make<bool>("enableTranslationTask" + name(), true);
@@ -352,13 +462,26 @@ void SharedAutonomy::start(mc_control::fsm::Controller & ctl)
   }
   assistOffset_.setZero();
   computedOffset_.setZero();
+  assistRotation_.setIdentity();
+  computedRotation_.setIdentity();
+  assistAngle_ = 0.0;
+  computedAngle_ = 0.0;
+  fullRotationValid_ = false;
+  orientationFrozen_ = false;
   lastWrittenValid_ = false;
   // Initialise the logged operator/blended targets so the first log rows are meaningful.
   readHumanTarget(ctl);
   blendedTargetPosition_ = humanTargetPosition_;
+  blendedVirtualHand_ = humanVirtualHand_;
   mc_rtc::log::info("[{}] Shared-autonomy execution mode: {}", name(),
                     singleTargetBlending_ ? "single blended hand target (rate-limited offset)"
                                           : "legacy dual weighted QP tasks");
+  if(singleTargetBlending_)
+  {
+    mc_rtc::log::info("[{}] virtual hand offset (hand frame) = [{:.3f}, {:.3f}, {:.3f}] m, orientation assist = {}",
+                      name(), virtualHandOffset_.x(), virtualHandOffset_.y(), virtualHandOffset_.z(),
+                      orientationAssist_ ? "on" : "off");
+  }
   assistanceStatus_ = "starting";
   ctl.gui()->addElement(
       this, {"Avatar", "Shared Autonomy", name()},
@@ -367,6 +490,8 @@ void SharedAutonomy::start(mc_control::fsm::Controller & ctl)
       mc_rtc::gui::Label("Alpha", [this]() { return effectiveAlpha_; }),
       mc_rtc::gui::Label("Assist offset [m]", [this]() { return assistOffset_.norm(); }),
       mc_rtc::gui::Label("Computed offset [m] (shadow or applied)", [this]() { return computedOffset_.norm(); }),
+      mc_rtc::gui::Label("Assist rotation [deg]", [this]() { return assistAngle_ * 180.0 / M_PI; }),
+      mc_rtc::gui::Label("Computed rotation [deg]", [this]() { return computedAngle_ * 180.0 / M_PI; }),
       mc_rtc::gui::Checkbox(
           "Apply assistance to the robot (unchecked = shadow only)", [this]() { return applyAssistance_; },
           [this]() {
@@ -412,6 +537,8 @@ bool SharedAutonomy::run(mc_control::fsm::Controller & ctl)
                                             : "OFF: current condition has no assistance",
                         false);
     fallbackToManualRetargetting(ctl);
+    fullRotationValid_ = false;
+    orientationFrozen_ = false;
     commandAssist(ctl, Eigen::Vector3d::Zero());
     dataReady_ = false;
     selectedForAssistance_ = false;
@@ -437,6 +564,8 @@ bool SharedAutonomy::run(mc_control::fsm::Controller & ctl)
                           true);
     }
     fallbackToManualRetargetting(ctl);
+    fullRotationValid_ = false;
+    orientationFrozen_ = false;
     commandAssist(ctl, Eigen::Vector3d::Zero());
     selectedForAssistance_ = false;
     assistanceRequested_ = false;
@@ -631,10 +760,16 @@ bool SharedAutonomy::run(mc_control::fsm::Controller & ctl)
     const bool translationAssist = enableTranslationTask && !needToWaitBis;
     if(singleTargetBlending_)
     {
-      // blended = (1 - alpha) * operator + alpha * goal  <=>  operator + alpha * (goal - operator)
+      // blended = (1 - alpha) * operator + alpha * goal  <=>  operator + alpha * (goal - operator),
+      // applied to the virtual hand (the plate itself when virtual_hand_offset is zero).
       const double a = std::clamp(alpha, 0.0, 1.0);
-      commandAssist(ctl, translationAssist ? Eigen::Vector3d(a * (targetPosition - humanTargetPosition_))
-                                           : Eigen::Vector3d::Zero());
+      targetDistance_ = (targetPosition - humanVirtualHand_).norm();
+      const Eigen::Quaterniond desiredRotation =
+          desiredAssistRotation(targetPosition, translationAssist ? a : 0.0);
+      commandAssist(ctl,
+                    translationAssist ? Eigen::Vector3d(a * (targetPosition - humanVirtualHand_))
+                                      : Eigen::Vector3d::Zero(),
+                    desiredRotation);
       hand_taskTranslation->weight(0);
       currentHandTask->weight(800);
     }
@@ -648,7 +783,8 @@ bool SharedAutonomy::run(mc_control::fsm::Controller & ctl)
       hand_taskTranslation->weight(800*alpha);
       currentHandTask->weight(800*(1-alpha));
     }
-    // Single-target mode only corrects the position; the operator keeps the hand orientation.
+    // Single-target mode corrects the orientation (if enabled) inside the blended target;
+    // the legacy orientation task stays off.
     if(singleTargetBlending_ || !enableOrientationTask || needToWaitBis)
     {
       hand_taskOrientationDown->weight(0);
@@ -658,7 +794,9 @@ bool SharedAutonomy::run(mc_control::fsm::Controller & ctl)
       hand_taskOrientationDown->weight(800*alpha);
     }
     const bool translationActive = translationAssist && alpha > 0.0;
-    const bool orientationActive = !singleTargetBlending_ && enableOrientationTask && !needToWaitBis && alpha > 0.0;
+    const bool orientationActive =
+        singleTargetBlending_ ? (orientationAssist_ && translationAssist && alpha > 0.0 && fullRotationValid_)
+                              : (enableOrientationTask && !needToWaitBis && alpha > 0.0);
     if(shadow_)
     {
       setAssistanceStatus(translationActive ? "SHADOW: would assist towards " + currentGoalNameLog_ + " (not applied)"
@@ -683,6 +821,8 @@ bool SharedAutonomy::run(mc_control::fsm::Controller & ctl)
     hand_taskTranslation->reset();
     //hand_taskOrientation->reset();
     hand_taskOrientationDown->reset();
+    fullRotationValid_ = false;
+    orientationFrozen_ = false;
     commandAssist(ctl, Eigen::Vector3d::Zero());
     setAssistanceStatus(std::string(shadow_ ? "SHADOW " : "")
                             + (!selectedForAssistance_ ? "IDLE: predicted goal belongs to the other hand"

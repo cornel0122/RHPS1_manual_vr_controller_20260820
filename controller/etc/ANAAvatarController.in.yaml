@@ -462,15 +462,21 @@ states:
         left_robot_hand_frame: "LeftHandSupportPlate"
         right_robot_hand_frame: "RightHandSupportPlate"
         robot_camera_frame: "ZMiniCenter"
+        # 假想手：支撑板局部坐标中的偏移（夹具沿 -Z 伸出）。识别端拿到的手部点就是它，
+        # 必须与共享自主的 virtual_hand_offset 相同，二者都由 CMake 变量生成。
+        virtual_hand_offset: [@AVATAR_VIRTUAL_HAND_OFFSET@]
     camera_optical_frame_id: "head_camera_optical_frame"
     camera_pose_topic: "/rtgr/robot/camera_pose"
     left_hand_camera_topic: "/rtgr/robot/left_hand_point_camera"
     right_hand_camera_topic: "/rtgr/robot/right_hand_point_camera"
+    # 实测右手支撑板中心（不加假想手偏移），识别端画成第二种颜色，用来反向校对相机位姿。
+    right_hand_actual_camera_topic: "/rtgr/robot/right_hand_actual_point_camera"
     use_robot_camera_transform: true
     primary_only_assistance: true
     primary_assistance_actions: ["approach_or_grab", "grab"]
     map_primary_to_guillaume_grab: true
-    assistance_object_allowlist: ["pitcher", "bottle", "salt", "sauce", "potato1"]
+    # 空 = 识别端给出的任何物体都可以辅助；不可能的类别（桌椅、人、电视等）在识别端过滤。
+    assistance_object_allowlist: []
     assistance_object_aliases:
       potato: "potato1"
       # MuJoCo 当前使用 salt；保留 pepper 别名，避免后续场景改名后中断辅助。
@@ -497,14 +503,20 @@ states:
     apply_assistance: true
     shadow_when_assistance_off: true
     # 各目标的抓取偏移 [m]，机器人世界坐标（x 前、y 左、z 上），加到识别出的物体位置上。
-    # 写了这个表就整体替换代码里的默认值；换成真实物体时只需改这里（物体还需加入
-    # ANA::IntentRecognitionBridge 的 assistance_object_allowlist）。当前数值沿用 MuJoCo 厨房场景。
-    goal_offsets:
-      grab_potato1: {right: [-0.02, -0.02, 0.0], left: [-0.02, 0.00, 0.0]}
-      grab_bottle:  {right: [-0.03,  0.02, 0.0], left: [-0.03, -0.02, 0.0]}
-      grab_pitcher: [-0.10, 0.00, 0.0]
-      grab_salt:    {right: [-0.03, -0.02, 0.0], left: [-0.03, 0.00, 0.0]}
-      grab_sauce:   [-0.03, -0.02, 0.0]
+    # 写了这个表就整体替换代码里的默认值。现在由通用的假想手（robot/rhps1/virtual_hand_offset）
+    # 代替逐物体偏移，所以置空；个别物体以后需要特殊处理时再在这里加，例如
+    #   grab_pitcher: [-0.10, 0.00, 0.0]
+    goal_offsets: {}
+    # 朝向辅助（仅单目标融合）：以假想手为支点转动手，使手轴（夹具伸出方向，局部 -Z）
+    # 指向目标点，即支撑板中心、假想手、目标点在一条直线上。修正量 = 从当前手轴到目标方向的
+    # 最小转动（不超过 max_angle），按 alpha 插值并限速；假想手离目标小于 freeze_distance 时
+    # 不再重新计算方向，保持最后的修正。
+    orientation_assist:
+      enabled: true
+      hand_axis: [0.0, 0.0, -1.0]
+      max_angular_speed: 0.5   # [rad/s]
+      max_angle: 0.52          # [rad]，约 30 度
+      freeze_distance: 0.10    # [m]
     overwritten_Task: "ANA::LeftHandRetargeting"
     translationStiffness: 0.25
     orientationStiffness: 3
@@ -519,6 +531,9 @@ states:
         body_frame_relative_pose:
           translation: [0, 0, 0]
           rotation: [0, 0, 0]
+        # 假想手：辅助真正拉向目标的点，在支撑板局部坐标中（夹具沿 -Z 伸出）。
+        # 占位值，真机上需实测支撑板中心到夹持点的距离。
+        virtual_hand_offset: [@AVATAR_VIRTUAL_HAND_OFFSET@]
         activeJoints: [
           L_SHOULDER_P, L_SHOULDER_R, L_SHOULDER_Y,
           L_ELBOW_P, L_ELBOW_Y,
@@ -1423,6 +1438,19 @@ states:
     backend: "cornel"
     write_assistance_datastore: false
     robot_inputs_rate: 30.0
+
+  # 单手（右手）共享自主：意图识别桥写辅助数据，只运行右手 SharedAutonomy，无实验门控。
+  # RViz Avatar/Shared Autonomy 可以随时取消勾选 "Apply assistance"，退回 shadow。
+  ANA::IntentRecognitionBridgeAssist:
+    base: ANA::IntentRecognitionBridge
+    enabled: true
+    backend: "cornel"
+    write_assistance_datastore: true
+    robot_inputs_rate: 30.0
+
+  ANA::SharedAutonomyRightHandAssist:
+    base: ANA::SharedAutonomyRightHand
+    apply_assistance: true
 
   ANA::IntentRecognitionBridgeExperiment:
     base: ANA::IntentRecognitionBridge
