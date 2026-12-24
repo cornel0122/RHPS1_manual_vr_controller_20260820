@@ -94,6 +94,10 @@ private:
   bool fullRotationValid_ = false;
   bool orientationFrozen_ = false;
   std::string fullRotationGoal_;
+  // Between-trial reset (written by ViveHandBridge): clears the per-trial assistance memory.
+  std::string experimentResetKey_ = "ANA::Experiment::reset_count";
+  int lastExperimentResetCount_ = -1;
+  void clearTrialState(mc_control::fsm::Controller & ctl);
   double assistAngle_ = 0.0;
   double computedAngle_ = 0.0;
   Eigen::Quaterniond desiredAssistRotation(const Eigen::Vector3d & goal, double alpha);

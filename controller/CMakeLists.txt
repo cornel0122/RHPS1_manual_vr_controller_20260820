@@ -69,6 +69,9 @@ set(AVATAR_HAND_ORIENTATION_CALIBRATION_GUI "false")
 # 纯手动 FSM 的默认跳转：Pause 后直接进入遥操作。
 set(AVATAR_MANUAL_FSM_TRANSITIONS
     "      - [Pause, OK, Avatar::Retargetting::Manual, Auto]")
+# 实验 FSM 的默认跳转：Pause 后直接进入实验遥操作（LEAP 实验版使用）。
+set(AVATAR_EXPERIMENT_FSM_TRANSITIONS
+    "      - [Pause, OK, Avatar::Retargetting::Experiment, Auto]")
 # 共享自主的假想手：支撑板局部坐标中的偏移 [m]（RHPS1 夹具沿 -Z 伸出）。
 # 意图识别桥（手部点）与共享自主（被拉向目标的点）共用这一个值。占位值，待真机实测。
 set(AVATAR_VIRTUAL_HAND_OFFSET "0.0, 0.0, -0.10")
@@ -172,10 +175,15 @@ set(AVATAR_EXTRA_CONFIG "")
 # Experiment input comes exclusively from ViveHandBridge. The legacy retargetting
 # states only create the hand/arm tasks and no longer need a live mocap plugin.
 set(AVATAR_PLUGINS "[]")
+# Sake2 实验版先做启动划臂（Strict：RViz "Start next state"），复位目标即划臂后的姿态。
+set(AVATAR_EXPERIMENT_FSM_TRANSITIONS
+    "      - [Pause, OK, ANA::SweepHandsOverTable, Strict]\n      - [ANA::SweepHandsOverTable, OK, Avatar::Retargetting::Experiment, Auto]")
 configure_file(etc/ANAAvatarController.in.yaml
                "${CMAKE_CURRENT_BINARY_DIR}/etc/${PROJECT_NAME}_experiment.yaml")
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/etc/${PROJECT_NAME}_experiment.yaml"
         DESTINATION "${MC_CONTROLLER_INSTALL_PREFIX}/etc")
+set(AVATAR_EXPERIMENT_FSM_TRANSITIONS
+    "      - [Pause, OK, Avatar::Retargetting::Experiment, Auto]")
 
 set(AVATAR_INITIAL_STATE "Avatar::Initial")
 set(AVATAR_INITIAL_STATE_OUTPUT "OK")

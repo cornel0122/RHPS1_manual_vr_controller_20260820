@@ -1409,15 +1409,36 @@ states:
       rhps1:
         control_mujoco_adhesion: false
 
-  # 实体实验版本由 Operator PC 在运行时发送条件 1-4。每条启动命令带唯一
-  # session ID；新 session 会冻结当前目标并重新等待左右 menu 确认。
+  # 实体实验版本由 Operator PC 在运行时发送条件 1-6。每条启动命令带唯一
+  # session ID；新 session 会冻结当前目标、复位，并等待 RViz 许可和左右 menu 确认。
   ANA::ViveHandBridgeExperiment:
     base: ANA::ViveHandBridgeManual
     experiment_condition_enabled: true
     experiment_condition_required: true
     experiment_rearm_on_command: true
     experiment_condition_topic: "/ana/experiment_condition"
+    experiment_state_topic: "/ana/experiment_state"
+    # Only used when experiment_conditions is absent (legacy 4-condition design).
     experiment_delayed_input_seconds: 1.5
+    # Six runtime conditions (2026-12-24): delay {0, 1.5 s round trip} x assistance.
+    # command_delay delays the VIVE hand/arm/HMD commands here; video_delay is applied to the HMD
+    # image on the Operator PC. The operator perceives command_delay + video_delay.
+    # assistance: none | pre_grasp | pre_and_post_grasp; hands: right | both; intent_model: none | hmm | chmm.
+    experiment_conditions:
+      - {id: 1, command_delay: 0.0, video_delay: 0.0, assistance: none, hands: right, intent_model: none}
+      - {id: 2, command_delay: 0.0, video_delay: 0.0, assistance: pre_grasp, hands: right, intent_model: hmm}
+      - {id: 3, command_delay: 0.0, video_delay: 0.0, assistance: pre_and_post_grasp, hands: both, intent_model: chmm}
+      - {id: 4, command_delay: 0.75, video_delay: 0.75, assistance: none, hands: right, intent_model: none}
+      - {id: 5, command_delay: 0.75, video_delay: 0.75, assistance: pre_grasp, hands: right, intent_model: hmm}
+      - {id: 6, command_delay: 0.75, video_delay: 0.75, assistance: pre_and_post_grasp, hands: both, intent_model: chmm}
+    # A new condition pauses, returns to the start pose, opens the grippers and clears the assistance.
+    experiment_reset_on_condition: true
+    # Conditions change only between trials: while tracking is RUNNING a new condition is rejected.
+    experiment_reject_condition_while_running: true
+    # The reset button also pauses running tracking instead of being rejected.
+    experiment_reset_pauses_tracking: true
+    # The two-hand menu start is accepted only after "Participant may start" is ticked in RViz.
+    experiment_start_requires_permission: true
 
   # HMD rotation follows the same runtime condition as the hand/arm input.
   # Camera images remain on the independent ZED/overlay path and are never delayed here.
@@ -1428,8 +1449,8 @@ states:
     experiment_session_key: "ANA::Experiment::session_id"
     experiment_condition_ready_key: "ANA::Experiment::condition_received"
 
-  # 四个实验条件都运行 Cornel 意图识别并记录结果。条件 1/3 由下方
-  # SharedAutonomy 的硬门控阻止任何辅助输出，条件 2/4 才允许辅助进入 QP。
+  # 所有实验条件都运行 Cornel 意图识别并记录结果。无辅助条件由下方
+  # SharedAutonomy 的硬门控阻止任何辅助输出；左手辅助只在 hands: both 的条件打开。
   # 静默共享自主：只运行意图识别并记录，不写辅助数据、不改变机器人动作。
   # 发布相机位姿与手部点（Vive 人工目标）供 Operator PC 上的识别器使用，限频 30 Hz。
   ANA::IntentRecognitionBridgeShadow:
@@ -1457,16 +1478,18 @@ states:
     enabled: true
     backend: "cornel"
     write_assistance_datastore: true
+    robot_inputs_rate: 30.0
 
   ANA::SharedAutonomyLeftHandExperiment:
     base: ANA::SharedAutonomyLeftHand
     use_experiment_assistance_gate: true
-    experiment_assistance_key: "ANA::Experiment::assistance_enabled"
+    # Left-hand assistance only in conditions with hands: both.
+    experiment_assistance_key: "ANA::Experiment::assistance_left_enabled"
 
   ANA::SharedAutonomyRightHandExperiment:
     base: ANA::SharedAutonomyRightHand
     use_experiment_assistance_gate: true
-    experiment_assistance_key: "ANA::Experiment::assistance_enabled"
+    experiment_assistance_key: "ANA::Experiment::assistance_right_enabled"
 
   Avatar::Retargetting::Manual:
     base: Parallel
@@ -1557,7 +1580,7 @@ states:
   ANA::ExperimentDemoFSM:
     base: Meta
     transitions:
-      - [Pause, OK, Avatar::Retargetting::Experiment, Auto]
+@AVATAR_EXPERIMENT_FSM_TRANSITIONS@
     configs:
       Pause:
         duration: 2

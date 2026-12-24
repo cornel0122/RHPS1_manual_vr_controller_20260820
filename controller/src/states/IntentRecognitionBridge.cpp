@@ -47,6 +47,7 @@ void IntentRecognitionBridge::configure(const mc_rtc::Configuration & config)
   config("confidence_threshold", confidenceThreshold_);
   config("alpha_cap", alphaCap_);
   config("intent_timeout", intentTimeout_);
+  config("experiment_reset_key", experimentResetKey_);
   config("position_scale", positionScale_);
   config("left_hand_task", leftTaskKey_);
   config("right_hand_task", rightTaskKey_);
@@ -260,6 +261,26 @@ bool IntentRecognitionBridge::run(mc_control::fsm::Controller & ctl)
   {
     rclcpp::spin_some(node_);
     publishRobotInputs(ctl);
+  }
+
+  if(ctl.datastore().has(experimentResetKey_))
+  {
+    const int count = ctl.datastore().get<int>(experimentResetKey_);
+    if(lastExperimentResetCount_ >= 0 && count != lastExperimentResetCount_)
+    {
+      // Wait for a fresh packet; until then no goal carries any authority.
+      hasPacket_ = false;
+      hasLeftPacket_ = false;
+      hasRightPacket_ = false;
+      lastPacketTime_ = -1.0;
+      currentAlpha_ = 0.0;
+      for(const auto & key : {"goalPredictionAlpha", "goalPredictionAlphaLeft", "goalPredictionAlphaRight"})
+      {
+        if(ctl.datastore().has(key)) { ctl.datastore().get<double>(key) = 0.0; }
+      }
+      mc_rtc::log::info("[{}] experiment reset: intent packets cleared", name());
+    }
+    lastExperimentResetCount_ = count;
   }
 
   if(!hasPacket_)

@@ -12,6 +12,7 @@ void SharedAutonomy::configure(const mc_rtc::Configuration & config)
   config("enabled", enabled_);
   config("use_experiment_assistance_gate", useExperimentAssistanceGate_);
   config("experiment_assistance_key", experimentAssistanceKey_);
+  config("experiment_reset_key", experimentResetKey_);
   config("single_target_blending", singleTargetBlending_);
   config("assist_offset_max_speed", assistOffsetMaxSpeed_);
   config("apply_assistance", applyAssistance_);
@@ -520,8 +521,32 @@ void SharedAutonomy::start(mc_control::fsm::Controller & ctl)
   addExperimentLogs(ctl);
 }
 
+void SharedAutonomy::clearTrialState(mc_control::fsm::Controller &)
+{
+  // The applied offset is not snapped to zero: it keeps decaying at assist_offset_max_speed so the
+  // held target never jumps. Everything that carries over between trials is cleared.
+  computedOffset_.setZero();
+  computedRotation_.setIdentity();
+  computedAngle_ = 0.0;
+  fullRotationValid_ = false;
+  orientationFrozen_ = false;
+  fullRotationGoal_.clear();
+  selectedForAssistance_ = false;
+  assistanceRequested_ = false;
+  currentGoalNameLog_ = "none";
+  targetDistance_ = 0.0;
+  mc_rtc::log::info("[{}] experiment reset: assistance state cleared (applied offset {:.3f} m decays)", name(),
+                    assistOffset_.norm());
+}
+
 bool SharedAutonomy::run(mc_control::fsm::Controller & ctl)
 {
+  if(ctl.datastore().has(experimentResetKey_))
+  {
+    const int count = ctl.datastore().get<int>(experimentResetKey_);
+    if(lastExperimentResetCount_ >= 0 && count != lastExperimentResetCount_) { clearTrialState(ctl); }
+    lastExperimentResetCount_ = count;
+  }
   // Read the operator's hand target once, before this state writes anything this cycle.
   readHumanTarget(ctl);
   experimentGateOpen_ = !useExperimentAssistanceGate_

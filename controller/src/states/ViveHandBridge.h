@@ -177,6 +177,26 @@ private:
   std::string controlStateName() const;
   void clearInputHistories();
   std::string experimentConditionName(int condition) const;
+  struct ExperimentConditionSpec
+  {
+    int id = 0;
+    std::string name;
+    // One-way delays [s]; the operator perceives command_delay + video_delay.
+    double commandDelay = 0.0;
+    double videoDelay = 0.0;
+    // none | pre_grasp | pre_and_post_grasp
+    std::string assistance = "none";
+    // right | both
+    std::string hands = "right";
+    // none | hmm | chmm: which recogniser output drives the assistance.
+    std::string intentModel = "none";
+  };
+  const ExperimentConditionSpec * findExperimentCondition(int condition) const;
+  void loadExperimentConditions(const mc_rtc::Configuration & config, bool legacyConditionsAllowed);
+  void publishExperimentState(const std::string & event);
+  void requestExperimentReset(const std::string & reason);
+  void openGrippersForReset(mc_control::fsm::Controller & ctl);
+  std::string gripperHoldingLabel(const HandState & hand) const;
   void updateDelayedInputs();
   double now() const;
   void pushSample(HandState & state, const Controller & msg);
@@ -334,6 +354,29 @@ private:
   sva::PTransformd experimentResetFromHead_ = sva::PTransformd::Identity();
   std::vector<std::vector<double>> experimentStartPosture_;
   std::vector<std::vector<double>> experimentResetFromPosture_;
+  // Reset path: lift the hand/arm targets to the higher of the current and start heights first,
+  // then move horizontally to the start pose. Fraction of the reset spent lifting (0 if no lift).
+  double experimentResetLiftFraction_ = 0.35;
+  double experimentResetActiveLiftFraction_ = 0.0;
+  double experimentResetActiveDuration_ = 8.0;
+  // A reset whose targets are already this close to the start pose finishes in experiment_reset_short_duration.
+  double experimentResetNearTranslation_ = 0.01;
+  double experimentResetNearRotationDeg_ = 3.0;
+  double experimentResetShortDuration_ = 0.5;
+  bool experimentResetOpensGrippers_ = true;
+  // Running tracking is paused instead of rejecting the reset.
+  bool experimentResetPausesTracking_ = true;
+  // A new condition holds the robot, starts a reset and withdraws the start permission.
+  bool experimentResetOnCondition_ = false;
+  // A condition received while tracking is RUNNING is dropped instead of interrupting the trial.
+  bool experimentRejectConditionWhileRunning_ = false;
+  std::string experimentResetReason_ = "";
+  int experimentResetCount_ = 0;
+  // Start permission: the participant's menu chord starts tracking only after the experimenter ticks it.
+  bool experimentStartRequiresPermission_ = false;
+  bool experimentStartPermitted_ = false;
+  bool experimentStartBlockedLogged_ = false;
+  std::string experimentStartStatus_ = "";
 
   HandState left_;
   HandState right_;
@@ -347,6 +390,9 @@ private:
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr experimentCommandSub_;
   // Acknowledgement of the applied condition, so the Operator PC console can confirm a switch.
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr experimentAckPub_;
+  // JSON snapshot of the condition, reset counter and start permission (transient_local).
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr experimentStatePub_;
+  std::string experimentStateTopic_ = "/ana/experiment_state";
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr controlModeSub_;
 
   std::string leftTaskName_ = "ANA::LeftHandRetargetingTask";
@@ -412,6 +458,17 @@ private:
   std::string experimentAssistanceKey_ = "ANA::Experiment::assistance_enabled";
   std::string experimentDelayKey_ = "ANA::Experiment::input_delay";
   std::string experimentConditionReadyKey_ = "ANA::Experiment::condition_received";
+  std::string experimentAssistanceLeftKey_ = "ANA::Experiment::assistance_left_enabled";
+  std::string experimentAssistanceRightKey_ = "ANA::Experiment::assistance_right_enabled";
+  std::string experimentAssistanceScopeKey_ = "ANA::Experiment::assistance_scope";
+  std::string experimentIntentModelKey_ = "ANA::Experiment::intent_model";
+  std::string experimentVideoDelayKey_ = "ANA::Experiment::video_delay";
+  std::string experimentResetCountKey_ = "ANA::Experiment::reset_count";
+  std::vector<ExperimentConditionSpec> experimentConditions_;
+  std::string experimentAssistanceScope_ = "none";
+  std::string experimentAssistanceHands_ = "right";
+  std::string experimentIntentModel_ = "none";
+  double experimentVideoDelay_ = 0.0;
   double openValue_ = 0.7;
   double closedValue_ = 0.05;
   double gripperSafetyThresholdDeg_ = 8.0;

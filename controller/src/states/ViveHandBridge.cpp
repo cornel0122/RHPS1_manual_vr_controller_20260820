@@ -135,6 +135,19 @@ void ViveHandBridge::configure(const mc_rtc::Configuration & config)
   config("control_mode_topic", controlModeTopic_);
   config("experiment_delayed_input_seconds", experimentDelayedInputSeconds_);
   experimentDelayedInputSeconds_ = std::max(0.0, experimentDelayedInputSeconds_);
+  config("experiment_state_topic", experimentStateTopic_);
+  config("experiment_reset_on_condition", experimentResetOnCondition_);
+  config("experiment_reject_condition_while_running", experimentRejectConditionWhileRunning_);
+  config("experiment_reset_opens_grippers", experimentResetOpensGrippers_);
+  config("experiment_reset_pauses_tracking", experimentResetPausesTracking_);
+  config("experiment_reset_lift_fraction", experimentResetLiftFraction_);
+  experimentResetLiftFraction_ = std::clamp(experimentResetLiftFraction_, 0.0, 0.8);
+  config("experiment_reset_near_translation", experimentResetNearTranslation_);
+  config("experiment_reset_near_rotation_deg", experimentResetNearRotationDeg_);
+  config("experiment_reset_short_duration", experimentResetShortDuration_);
+  experimentResetShortDuration_ = std::max(0.1, experimentResetShortDuration_);
+  config("experiment_start_requires_permission", experimentStartRequiresPermission_);
+  loadExperimentConditions(config, false);
   config("auto_zero", autoZero_);
   config("require_initial_two_hand_reset", requireInitialTwoHandReset_);
   config("initial_zero_requires_arm_trackers", initialZeroRequiresArmTrackers_);
@@ -166,6 +179,7 @@ void ViveHandBridge::configure(const mc_rtc::Configuration & config)
   config("two_hand_press_window", twoHandPressWindow_);
   config("two_hand_pause_hold_duration", twoHandPauseHoldDuration_);
   config("experiment_reset_duration", experimentResetDuration_);
+  experimentResetDuration_ = std::max(0.5, experimentResetDuration_);
   config("leap_tuning_apply_duration", hardwareTestApplyDuration_);
   std::vector<double> leapSequenceStageDurations(leapSequenceStageDurations_.begin(),
                                                  leapSequenceStageDurations_.end());
@@ -402,6 +416,7 @@ void ViveHandBridge::start(mc_control::fsm::Controller & ctl)
   ctl.datastore().make_call("ANA::Vive::tracking_started", [this]() -> bool { return trackingStarted_; });
   ctl.datastore().make_call("ANA::Vive::control_mode", [this]() -> std::string { return activeSide_; });
 
+  loadExperimentConditions(mc_rtc::Configuration{}, true);
   if(experimentConditionEnabled_)
   {
     ctl.datastore().make<int>(experimentConditionKey_, experimentCondition_);
@@ -410,7 +425,22 @@ void ViveHandBridge::start(mc_control::fsm::Controller & ctl)
     ctl.datastore().make<bool>(experimentAssistanceKey_, false);
     ctl.datastore().make<double>(experimentDelayKey_, inputDelay_);
     ctl.datastore().make<bool>(experimentConditionReadyKey_, false);
+    ctl.datastore().make<bool>(experimentAssistanceLeftKey_, false);
+    ctl.datastore().make<bool>(experimentAssistanceRightKey_, false);
+    ctl.datastore().make<std::string>(experimentAssistanceScopeKey_, experimentAssistanceScope_);
+    ctl.datastore().make<std::string>(experimentIntentModelKey_, experimentIntentModel_);
+    ctl.datastore().make<double>(experimentVideoDelayKey_, experimentVideoDelay_);
+    // Without permission gating every start is allowed, as before.
+    experimentStartPermitted_ = !experimentStartRequiresPermission_;
+    experimentStartStatus_ = experimentStartPermitted_ ? "allowed" : "blocked: tick 'Participant may start'";
   }
+  else
+  {
+    experimentStartRequiresPermission_ = false;
+    experimentStartPermitted_ = true;
+  }
+  // SharedAutonomy / IntentRecognitionBridge clear their per-trial state when this counter changes.
+  ctl.datastore().make<int>(experimentResetCountKey_, experimentResetCount_);
 
   // 机器人相关的 frame、夹具和人体相对偏移在启动时按当前 RobotModule 覆盖。
   // 这样 HRP4CR 与 RHPS1 可以共用 Vive 设备校准，同时保留各自的机器人参数。
@@ -564,8 +594,11 @@ void ViveHandBridge::start(mc_control::fsm::Controller & ctl)
     experimentCommandSub_ = node_->create_subscription<std_msgs::msg::String>(
         experimentCommandTopic_, qos, [this](const std_msgs::msg::String::SharedPtr msg) { onExperimentCommand(msg); });
     experimentAckPub_ = node_->create_publisher<std_msgs::msg::String>(experimentAckTopic_, qos);
-    mc_rtc::log::info("[{}] Waiting for experiment condition 1-4 on {} (acknowledged on {})", name(),
-                      experimentCommandTopic_, experimentAckTopic_);
+    experimentStatePub_ = node_->create_publisher<std_msgs::msg::String>(experimentStateTopic_, qos);
+    mc_rtc::log::info("[{}] Waiting for experiment condition 1-{} on {} (acknowledged on {}, state on {})", name(),
+                      experimentConditions_.size(), experimentCommandTopic_, experimentAckTopic_,
+                      experimentStateTopic_);
+    publishExperimentState("started");
   }
   if(controlMujocoAdhesion_)
   {
@@ -914,15 +947,44 @@ void ViveHandBridge::start(mc_control::fsm::Controller & ctl)
     addRightArmTuningLogs(ctl);
   }
 
+  // Experimenter panel: reset, start permission and gripper holding state.
   ctl.gui()->addElement(
-      this, {"Avatar", "Experiment Reset"},
+      this, {"Avatar", "Experiment"},
       mc_rtc::gui::Label("Vive control state", [this]() { return controlStateName(); }),
-      mc_rtc::gui::Label("Reset target", []() { return std::string("controller start pose"); }),
+      mc_rtc::gui::Label("Condition", [this]() -> const std::string & { return experimentConditionName_; }),
+      mc_rtc::gui::Label("Command / video delay [s]",
+                         [this]() { return fmt::format("{:.2f} / {:.2f}", inputDelay_, experimentVideoDelay_); }),
+      mc_rtc::gui::Label("Assistance", [this]()
+                         { return fmt::format("{} ({}), model {}", experimentAssistanceScope_,
+                                              experimentAssistanceHands_, experimentIntentModel_); }),
+      mc_rtc::gui::Label("Left gripper", [this]() { return gripperHoldingLabel(left_); }),
+      mc_rtc::gui::Label("Right gripper", [this]() { return gripperHoldingLabel(right_); }),
+      mc_rtc::gui::Label("Reset target", []() { return std::string("controller start pose (after sweep)"); }),
       mc_rtc::gui::Label("Start pose captured", [this]() { return experimentStartPoseCaptured_; }),
       mc_rtc::gui::Label("Reset status", [this]() -> const std::string & { return experimentResetStatus_; }),
       mc_rtc::gui::Label("Reset progress", [this]() { return experimentResetProgress_; }),
-      mc_rtc::gui::Button("Reset to experiment start pose", [this]() { experimentResetRequested_ = true; }),
+      mc_rtc::gui::Label("Reset count", [this]() { return std::to_string(experimentResetCount_); }),
+      mc_rtc::gui::Button("Reset to experiment start pose",
+                          [this]() { requestExperimentReset("RViz button"); }),
       mc_rtc::gui::Button("Abort reset", [this]() { experimentResetAbortRequested_ = true; }));
+  if(experimentStartRequiresPermission_)
+  {
+    ctl.gui()->addElement(
+        this, {"Avatar", "Experiment"},
+        mc_rtc::gui::Checkbox(
+            "Participant may start (menu)", [this]() { return experimentStartPermitted_; },
+            [this]()
+            {
+              experimentStartPermitted_ = !experimentStartPermitted_;
+              experimentStartBlockedLogged_ = false;
+              experimentStartStatus_ = experimentStartPermitted_ ? "allowed: waiting for two-hand menu press"
+                                                                 : "blocked by experimenter";
+              mc_rtc::log::info("[{}] Participant start permission {}", name(),
+                                experimentStartPermitted_ ? "GRANTED" : "withdrawn");
+              publishExperimentState(experimentStartPermitted_ ? "start_permitted" : "start_withdrawn");
+            }),
+        mc_rtc::gui::Label("Start status", [this]() -> const std::string & { return experimentStartStatus_; }));
+  }
 
   // 实验日志记录实际运行参数，便于区分无延迟和有延迟试次。
   const std::string experimentLogPrefix = name() + "_experiment_";
@@ -937,6 +999,17 @@ void ViveHandBridge::start(mc_control::fsm::Controller & ctl)
                            [this]() -> const std::string & { return experimentSessionId_; });
   ctl.logger().addLogEntry(experimentLogPrefix + "assistance-enabled", this,
                            [this]() { return experimentAssistanceEnabled_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "assistance-scope", this,
+                           [this]() -> const std::string & { return experimentAssistanceScope_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "assistance-hands", this,
+                           [this]() -> const std::string & { return experimentAssistanceHands_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "intent-model", this,
+                           [this]() -> const std::string & { return experimentIntentModel_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "video-delay-s", this, [this]() { return experimentVideoDelay_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "reset-active", this, [this]() { return experimentResetActive_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "reset-count", this, [this]() { return experimentResetCount_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "start-permitted", this,
+                           [this]() { return experimentStartPermitted_; });
   ctl.logger().addLogEntry(experimentLogPrefix + "linear-velocity-feedforward", this,
                            [this]() { return useLinearVelocityFeedforward_; });
   ctl.logger().addLogEntry(experimentLogPrefix + "angular-velocity-feedforward", this,
@@ -1047,6 +1120,17 @@ bool ViveHandBridge::run(mc_control::fsm::Controller & ctl)
       bothMenuHoldProgress_ = 0.0;
     }
   }
+  else if(((!requireInitialTwoHandReset_ && !trackingEverStarted_) || startChord) && !experimentStartPermitted_)
+  {
+    // The participant pressed menu before the experimenter allowed the next trial.
+    experimentStartStatus_ = "menu ignored: tick 'Participant may start' first";
+    if(!experimentStartBlockedLogged_)
+    {
+      experimentStartBlockedLogged_ = true;
+      mc_rtc::log::warning("[{}] Start chord ignored: participant start is not permitted in RViz", name());
+    }
+    menuActionArmed_ = false;
+  }
   else if((!requireInitialTwoHandReset_ && !trackingEverStarted_) || startChord)
   {
     if(startOrResumeTracking(ctl))
@@ -1055,6 +1139,8 @@ bool ViveHandBridge::run(mc_control::fsm::Controller & ctl)
       initialRightResetSeen_ = rightEnabled();
       menuActionArmed_ = false;
       ++startResumeCount_;
+      experimentStartStatus_ = "running";
+      experimentStartBlockedLogged_ = false;
     }
   }
 
@@ -1166,12 +1252,16 @@ void ViveHandBridge::teardown(mc_control::fsm::Controller & ctl)
   {
     const std::vector<std::string> keys = {experimentConditionKey_, experimentConditionNameKey_,
                                            experimentSessionKey_,   experimentAssistanceKey_,
-                                           experimentDelayKey_,     experimentConditionReadyKey_};
+                                           experimentDelayKey_,     experimentConditionReadyKey_,
+                                           experimentAssistanceLeftKey_, experimentAssistanceRightKey_,
+                                           experimentAssistanceScopeKey_, experimentIntentModelKey_,
+                                           experimentVideoDelayKey_};
     for(const auto & key : keys)
     {
       if(ctl.datastore().has(key)) { ctl.datastore().remove(key); }
     }
   }
+  if(ctl.datastore().has(experimentResetCountKey_)) { ctl.datastore().remove(experimentResetCountKey_); }
   ctl.gui()->removeElements(this);
   ctl.logger().removeLogEntries(this);
   for(const auto & entry : velocityValidationLogEntries_)
@@ -1401,9 +1491,10 @@ void ViveHandBridge::onExperimentCommand(const std_msgs::msg::String::SharedPtr 
     return;
   }
 
-  if(condition < 1 || condition > 4)
+  if(!findExperimentCondition(condition))
   {
-    mc_rtc::log::warning("[{}] Experiment condition must be 1, 2, 3 or 4; received '{}'", name(), command);
+    mc_rtc::log::warning("[{}] Experiment condition must be 1-{}; received '{}'", name(),
+                         experimentConditions_.size(), command);
     return;
   }
 
@@ -1470,6 +1561,15 @@ void ViveHandBridge::applyPendingExperimentCommand(mc_control::fsm::Controller &
   }
 
   const bool replacingActiveSession = experimentConditionReceived_ && trackingStarted_;
+  if(replacingActiveSession && experimentRejectConditionWhileRunning_)
+  {
+    // Conditions change only between trials: pause (or reset) first, then send the condition again.
+    pendingExperimentCommand_ = false;
+    mc_rtc::log::warning("[{}] Condition {} ({}) rejected: Vive control is RUNNING; pause first and send it again",
+                         name(), pendingExperimentCondition_, pendingExperimentSessionId_);
+    publishExperimentState(fmt::format("condition_rejected:{}", pendingExperimentCondition_));
+    return;
+  }
   if(experimentRearmOnCommand_)
   {
     holdAndRearmTracking();
@@ -1485,13 +1585,29 @@ void ViveHandBridge::applyPendingExperimentCommand(mc_control::fsm::Controller &
     clearInputHistories();
   }
 
-  experimentCondition_ = pendingExperimentCondition_;
+  const ExperimentConditionSpec * spec = findExperimentCondition(pendingExperimentCondition_);
+  if(!spec)
+  {
+    pendingExperimentCommand_ = false;
+    return;
+  }
+  experimentCondition_ = spec->id;
   experimentSessionId_ = pendingExperimentSessionId_;
-  experimentConditionName_ = experimentConditionName(experimentCondition_);
-  experimentAssistanceEnabled_ = experimentCondition_ == 2 || experimentCondition_ == 4;
-  inputDelay_ = experimentCondition_ >= 3 ? experimentDelayedInputSeconds_ : 0.0;
+  experimentConditionName_ = spec->name;
+  experimentAssistanceScope_ = spec->assistance;
+  experimentAssistanceHands_ = spec->hands;
+  experimentIntentModel_ = spec->intentModel;
+  experimentAssistanceEnabled_ = spec->assistance != "none";
+  inputDelay_ = spec->commandDelay;
+  experimentVideoDelay_ = spec->videoDelay;
   experimentConditionReceived_ = true;
   pendingExperimentCommand_ = false;
+  if(experimentStartRequiresPermission_)
+  {
+    experimentStartPermitted_ = false;
+    experimentStartBlockedLogged_ = false;
+    experimentStartStatus_ = "blocked: new condition, tick 'Participant may start'";
+  }
 
   ctl.datastore().get<int>(experimentConditionKey_) = experimentCondition_;
   ctl.datastore().get<std::string>(experimentConditionNameKey_) = experimentConditionName_;
@@ -1499,6 +1615,11 @@ void ViveHandBridge::applyPendingExperimentCommand(mc_control::fsm::Controller &
   ctl.datastore().get<bool>(experimentAssistanceKey_) = experimentAssistanceEnabled_;
   ctl.datastore().get<double>(experimentDelayKey_) = inputDelay_;
   ctl.datastore().get<bool>(experimentConditionReadyKey_) = true;
+  ctl.datastore().get<bool>(experimentAssistanceLeftKey_) = experimentAssistanceEnabled_ && spec->hands == "both";
+  ctl.datastore().get<bool>(experimentAssistanceRightKey_) = experimentAssistanceEnabled_;
+  ctl.datastore().get<std::string>(experimentAssistanceScopeKey_) = experimentAssistanceScope_;
+  ctl.datastore().get<std::string>(experimentIntentModelKey_) = experimentIntentModel_;
+  ctl.datastore().get<double>(experimentVideoDelayKey_) = experimentVideoDelay_;
 
   if(experimentAckPub_)
   {
@@ -1508,13 +1629,13 @@ void ViveHandBridge::applyPendingExperimentCommand(mc_control::fsm::Controller &
                            experimentAssistanceEnabled_ ? 1 : 0);
     experimentAckPub_->publish(ack);
   }
-  mc_rtc::log::success("[{}] Experiment session {}: condition {} ({}), input delay={:.1f}s, assistance={}",
-                       name(),
-                       experimentSessionId_,
-                       experimentCondition_,
-                       experimentConditionName_,
-                       inputDelay_,
-                       experimentAssistanceEnabled_);
+  mc_rtc::log::success("[{}] Experiment session {}: condition {} ({}), command delay={:.2f}s, video delay={:.2f}s, "
+                       "assistance={} ({}), intent model={}",
+                       name(), experimentSessionId_, experimentCondition_, experimentConditionName_, inputDelay_,
+                       experimentVideoDelay_, experimentAssistanceScope_, experimentAssistanceHands_,
+                       experimentIntentModel_);
+  publishExperimentState("condition");
+  if(experimentResetOnCondition_) { requestExperimentReset(fmt::format("condition {}", experimentCondition_)); }
 }
 
 void ViveHandBridge::holdAndRearmTracking()
@@ -1683,6 +1804,39 @@ void ViveHandBridge::captureExperimentStartPose(mc_control::fsm::Controller & ct
   mc_rtc::log::success("[{}] Captured controller start pose for between-trial reset", name());
 }
 
+namespace
+{
+double smoothstep(double x)
+{
+  const double r = std::clamp(x, 0.0, 1.0);
+  return r * r * (3.0 - 2.0 * r);
+}
+
+// Lift-first path: during [0, liftFraction] only the height rises to max(from.z, to.z); afterwards
+// the pose moves (horizontally, and down if needed) to the target while the orientation turns.
+sva::PTransformd liftFirstInterpolation(const sva::PTransformd & from,
+                                        const sva::PTransformd & to,
+                                        double ratio,
+                                        double liftFraction)
+{
+  sva::PTransformd lifted = from;
+  lifted.translation().z() = std::max(from.translation().z(), to.translation().z());
+  if(liftFraction <= 0.0) { return sva::interpolate(from, to, smoothstep(ratio)); }
+  if(ratio < liftFraction) { return sva::interpolate(from, lifted, smoothstep(ratio / liftFraction)); }
+  return sva::interpolate(lifted, to, smoothstep((ratio - liftFraction) / (1.0 - liftFraction)));
+}
+
+double poseTranslationDistance(const sva::PTransformd & a, const sva::PTransformd & b)
+{
+  return (a.translation() - b.translation()).norm();
+}
+
+double poseRotationDistance(const sva::PTransformd & a, const sva::PTransformd & b)
+{
+  return Eigen::Quaterniond(a.rotation()).angularDistance(Eigen::Quaterniond(b.rotation()));
+}
+} // namespace
+
 void ViveHandBridge::processExperimentReset(mc_control::fsm::Controller & ctl)
 {
   if(experimentResetAbortRequested_)
@@ -1695,13 +1849,19 @@ void ViveHandBridge::processExperimentReset(mc_control::fsm::Controller & ctl)
       pauseTracking();
       experimentResetStatus_ = "aborted; holding current pose";
       mc_rtc::log::warning("[{}] Experiment pose reset aborted", name());
+      publishExperimentState("reset_aborted");
     }
   }
 
   if(experimentResetRequested_)
   {
     experimentResetRequested_ = false;
-    if(trackingStarted_)
+    if(experimentResetActive_)
+    {
+      mc_rtc::log::info("[{}] Reset request ({}) ignored: a reset is already running", name(),
+                        experimentResetReason_);
+    }
+    else if(trackingStarted_ && !experimentResetPausesTracking_)
     {
       experimentResetStatus_ = "rejected: pause Vive control first";
       mc_rtc::log::warning("[{}] Reset rejected while Vive control is running", name());
@@ -1712,10 +1872,19 @@ void ViveHandBridge::processExperimentReset(mc_control::fsm::Controller & ctl)
     }
     else if(left_.task && right_.task && leftArm_.task && rightArm_.task)
     {
-      experimentResetFromLeftHand_ = left_.task->target();
-      experimentResetFromRightHand_ = right_.task->target();
-      experimentResetFromLeftArm_ = leftArm_.task->target();
-      experimentResetFromRightArm_ = rightArm_.task->target();
+      if(trackingStarted_)
+      {
+        // The experimenter's reset wins over the participant: hold first, then move.
+        pauseTracking();
+        ++pauseCount_;
+        mc_rtc::log::warning("[{}] Vive control paused for the experiment reset", name());
+      }
+      menuActionArmed_ = false;
+      // zeroRobot is the held operator target (without any shared-autonomy offset).
+      experimentResetFromLeftHand_ = left_.zeroRobot;
+      experimentResetFromRightHand_ = right_.zeroRobot;
+      experimentResetFromLeftArm_ = leftArm_.zeroRobot;
+      experimentResetFromRightArm_ = rightArm_.zeroRobot;
       if(headTask_)
       {
         experimentResetFromHead_ = headTask_->target();
@@ -1730,14 +1899,50 @@ void ViveHandBridge::processExperimentReset(mc_control::fsm::Controller & ctl)
           experimentResetFromPosture_[joint] = currentQ[joint];
         }
       }
+
+      const std::array<std::pair<const sva::PTransformd *, const sva::PTransformd *>, 4> pairs = {
+          {{&experimentResetFromLeftHand_, &experimentStartLeftHand_},
+           {&experimentResetFromRightHand_, &experimentStartRightHand_},
+           {&experimentResetFromLeftArm_, &experimentStartLeftArm_},
+           {&experimentResetFromRightArm_, &experimentStartRightArm_}}};
+      double maxTranslation = 0.0;
+      double maxRotation = 0.0;
+      double maxLift = 0.0;
+      for(const auto & pair : pairs)
+      {
+        maxTranslation = std::max(maxTranslation, poseTranslationDistance(*pair.first, *pair.second));
+        maxRotation = std::max(maxRotation, poseRotationDistance(*pair.first, *pair.second));
+        maxLift = std::max(maxLift, pair.second->translation().z() - pair.first->translation().z());
+      }
+      if(headTask_)
+      {
+        maxRotation = std::max(maxRotation, poseRotationDistance(experimentResetFromHead_, experimentStartHead_));
+      }
+      const bool alreadyThere = maxTranslation < experimentResetNearTranslation_
+                                && maxRotation < mc_rtc::constants::toRad(experimentResetNearRotationDeg_);
+      experimentResetActiveDuration_ = alreadyThere ? experimentResetShortDuration_ : experimentResetDuration_;
+      experimentResetActiveLiftFraction_ = maxLift > 0.01 ? experimentResetLiftFraction_ : 0.0;
+
+      openGrippersForReset(ctl);
+      ++experimentResetCount_;
+      ctl.datastore().get<int>(experimentResetCountKey_) = experimentResetCount_;
+      if(experimentStartRequiresPermission_)
+      {
+        experimentStartPermitted_ = false;
+        experimentStartBlockedLogged_ = false;
+        experimentStartStatus_ = "blocked: reset, tick 'Participant may start'";
+      }
+
       experimentResetStartTime_ = now();
       experimentResetProgress_ = 0.0;
       experimentResetActive_ = true;
       trackingPaused_ = true;
-      menuActionArmed_ = false;
-      experimentResetStatus_ = "resetting";
-      mc_rtc::log::warning("[{}] Returning robot to controller start pose over {:.1f}s", name(),
-                           experimentResetDuration_);
+      experimentResetStatus_ = fmt::format("resetting ({})", experimentResetReason_);
+      mc_rtc::log::warning("[{}] Reset #{} ({}): returning to the start pose over {:.1f}s (max {:.3f} m, {:.1f} deg, "
+                           "lift {:.3f} m)",
+                           name(), experimentResetCount_, experimentResetReason_, experimentResetActiveDuration_,
+                           maxTranslation, mc_rtc::constants::toDeg(maxRotation), std::max(0.0, maxLift));
+      publishExperimentState("reset_started");
     }
   }
 
@@ -1746,15 +1951,16 @@ void ViveHandBridge::processExperimentReset(mc_control::fsm::Controller & ctl)
     return;
   }
 
-  const double rawRatio = (now() - experimentResetStartTime_) / experimentResetDuration_;
+  const double rawRatio = (now() - experimentResetStartTime_) / experimentResetActiveDuration_;
   const double ratio = std::clamp(rawRatio, 0.0, 1.0);
-  const double smoothRatio = ratio * ratio * (3.0 - 2.0 * ratio);
+  const double smoothRatio = smoothstep(ratio);
+  const double lift = experimentResetActiveLiftFraction_;
   experimentResetProgress_ = ratio;
 
-  left_.zeroRobot = sva::interpolate(experimentResetFromLeftHand_, experimentStartLeftHand_, smoothRatio);
-  right_.zeroRobot = sva::interpolate(experimentResetFromRightHand_, experimentStartRightHand_, smoothRatio);
-  leftArm_.zeroRobot = sva::interpolate(experimentResetFromLeftArm_, experimentStartLeftArm_, smoothRatio);
-  rightArm_.zeroRobot = sva::interpolate(experimentResetFromRightArm_, experimentStartRightArm_, smoothRatio);
+  left_.zeroRobot = liftFirstInterpolation(experimentResetFromLeftHand_, experimentStartLeftHand_, ratio, lift);
+  right_.zeroRobot = liftFirstInterpolation(experimentResetFromRightHand_, experimentStartRightHand_, ratio, lift);
+  leftArm_.zeroRobot = liftFirstInterpolation(experimentResetFromLeftArm_, experimentStartLeftArm_, ratio, lift);
+  rightArm_.zeroRobot = liftFirstInterpolation(experimentResetFromRightArm_, experimentStartRightArm_, ratio, lift);
   if(headTask_)
   {
     headTask_->target(sva::interpolate(experimentResetFromHead_, experimentStartHead_, smoothRatio));
@@ -1790,9 +1996,12 @@ void ViveHandBridge::processExperimentReset(mc_control::fsm::Controller & ctl)
   if(ratio >= 1.0)
   {
     experimentResetActive_ = false;
-    experimentResetStatus_ = "complete; waiting for two-hand menu press";
+    experimentResetStatus_ = experimentStartRequiresPermission_
+                                 ? "complete; tick 'Participant may start', then two-hand menu press"
+                                 : "complete; waiting for two-hand menu press";
     experimentResetProgress_ = 1.0;
-    mc_rtc::log::success("[{}] Experiment pose reset complete", name());
+    mc_rtc::log::success("[{}] Experiment pose reset #{} complete", name(), experimentResetCount_);
+    publishExperimentState("reset_complete");
   }
 }
 
@@ -1851,19 +2060,156 @@ void ViveHandBridge::clearInputHistories()
 
 std::string ViveHandBridge::experimentConditionName(int condition) const
 {
-  switch(condition)
+  const ExperimentConditionSpec * spec = findExperimentCondition(condition);
+  return spec ? spec->name : "invalid";
+}
+
+const ViveHandBridge::ExperimentConditionSpec * ViveHandBridge::findExperimentCondition(int condition) const
+{
+  for(const auto & spec : experimentConditions_)
   {
-    case 1:
-      return "no-delay / no-assistance";
-    case 2:
-      return "no-delay / assistance";
-    case 3:
-      return "1.5s-delay / no-assistance";
-    case 4:
-      return "1.5s-delay / assistance";
-    default:
-      return "invalid";
+    if(spec.id == condition) { return &spec; }
   }
+  return nullptr;
+}
+
+void ViveHandBridge::loadExperimentConditions(const mc_rtc::Configuration & config, bool legacyConditionsAllowed)
+{
+  // configure() runs once per configuration layer: only a layer that names the list replaces it.
+  // With no list at all, start() calls this again with an empty configuration for the legacy table.
+  if(!config.has("experiment_conditions"))
+  {
+    if(!experimentConditions_.empty() || !legacyConditionsAllowed) { return; }
+    // Legacy 2 x 2 design: 1/2 without delay, 3/4 delayed; 2/4 with right-hand pre-grasp assistance.
+    const double d = experimentDelayedInputSeconds_;
+    experimentConditions_ = {{1, "no-delay / no-assistance", 0.0, 0.0, "none", "right", "none"},
+                             {2, "no-delay / assistance", 0.0, 0.0, "pre_grasp", "right", "hmm"},
+                             {3, fmt::format("{:.1f}s-delay / no-assistance", d), d, 0.0, "none", "right", "none"},
+                             {4, fmt::format("{:.1f}s-delay / assistance", d), d, 0.0, "pre_grasp", "right", "hmm"}};
+    return;
+  }
+  experimentConditions_.clear();
+  const std::vector<mc_rtc::Configuration> entries = config("experiment_conditions");
+  for(size_t i = 0; i < entries.size(); ++i)
+  {
+    const auto & entry = entries[i];
+    ExperimentConditionSpec spec;
+    spec.id = static_cast<int>(i) + 1;
+    entry("id", spec.id);
+    entry("command_delay", spec.commandDelay);
+    entry("video_delay", spec.videoDelay);
+    entry("assistance", spec.assistance);
+    entry("hands", spec.hands);
+    entry("intent_model", spec.intentModel);
+    spec.commandDelay = std::clamp(spec.commandDelay, 0.0, 5.0);
+    spec.videoDelay = std::clamp(spec.videoDelay, 0.0, 5.0);
+    if(spec.assistance != "none" && spec.assistance != "pre_grasp" && spec.assistance != "pre_and_post_grasp")
+    {
+      mc_rtc::log::error_and_throw<std::runtime_error>(
+          "[{}] experiment condition {}: assistance '{}' must be none, pre_grasp or pre_and_post_grasp", name(),
+          spec.id, spec.assistance);
+    }
+    if(spec.hands != "right" && spec.hands != "both")
+    {
+      mc_rtc::log::error_and_throw<std::runtime_error>("[{}] experiment condition {}: hands '{}' must be right or both",
+                                                       name(), spec.id, spec.hands);
+    }
+    if(spec.intentModel != "none" && spec.intentModel != "hmm" && spec.intentModel != "chmm")
+    {
+      mc_rtc::log::error_and_throw<std::runtime_error>(
+          "[{}] experiment condition {}: intent_model '{}' must be none, hmm or chmm", name(), spec.id,
+          spec.intentModel);
+    }
+    if(spec.id < 1 || findExperimentCondition(spec.id))
+    {
+      mc_rtc::log::error_and_throw<std::runtime_error>("[{}] experiment condition id {} is invalid or duplicated",
+                                                       name(), spec.id);
+    }
+    spec.name = fmt::format("{:.1f}s round trip / {}", spec.commandDelay + spec.videoDelay,
+                            spec.assistance == "none" ? std::string("no assistance")
+                                                      : fmt::format("{} {} ({})", spec.intentModel, spec.assistance,
+                                                                    spec.hands));
+    entry("name", spec.name);
+    experimentConditions_.push_back(spec);
+  }
+  if(experimentConditions_.empty())
+  {
+    mc_rtc::log::error_and_throw<std::runtime_error>("[{}] experiment_conditions is empty", name());
+  }
+}
+
+namespace
+{
+std::string jsonEscape(const std::string & text)
+{
+  std::string out;
+  for(const char c : text)
+  {
+    if(c == '"' || c == '\\') { out += '\\'; }
+    if(static_cast<unsigned char>(c) < 0x20) { continue; }
+    out += c;
+  }
+  return out;
+}
+} // namespace
+
+void ViveHandBridge::publishExperimentState(const std::string & event)
+{
+  if(!experimentStatePub_) { return; }
+  std_msgs::msg::String msg;
+  msg.data = fmt::format(
+      "{{\"event\":\"{}\",\"time\":{:.3f},\"condition\":{},\"name\":\"{}\",\"session\":\"{}\","
+      "\"command_delay\":{:.3f},\"video_delay\":{:.3f},\"assistance\":\"{}\",\"hands\":\"{}\","
+      "\"intent_model\":\"{}\",\"reset_count\":{},\"start_permitted\":{},\"state\":\"{}\"}}",
+      jsonEscape(event), now(), experimentCondition_, jsonEscape(experimentConditionName_),
+      jsonEscape(experimentSessionId_), inputDelay_, experimentVideoDelay_, experimentAssistanceScope_,
+      experimentAssistanceHands_, experimentIntentModel_, experimentResetCount_,
+      experimentStartPermitted_ ? "true" : "false", controlStateName());
+  experimentStatePub_->publish(msg);
+}
+
+void ViveHandBridge::requestExperimentReset(const std::string & reason)
+{
+  experimentResetReason_ = reason;
+  experimentResetRequested_ = true;
+}
+
+void ViveHandBridge::openGrippersForReset(mc_control::fsm::Controller & ctl)
+{
+  auto open = [&](HandState & hand, const std::string & gripperName, const std::string & side)
+  {
+    if(hand.contactHoldReported)
+    {
+      publishGraspEvent(side, "contact_release", 0.0);
+      hand.contactHoldReported = false;
+    }
+    if(hand.gripperClosed || hand.graspConfirmed) { publishGraspEvent(side, "gripper_opened", 0.0); }
+    hand.contactHold = false;
+    hand.contactLagTime = 0.0;
+    hand.gripperClosed = false;
+    hand.graspConfirmed = false;
+    hand.analogOpeningInitialized = false;
+    hand.ringCommandQ.clear();
+    hand.ringProgressInitialized = false;
+    // Re-activated by the next start; until then the gripper keeps the open target below.
+    hand.gripperCommandActive = false;
+    if(experimentResetOpensGrippers_ && controlGrippers_ && hand.gripperReady && ctl.robot().hasGripper(gripperName))
+    {
+      ctl.robot().gripper(gripperName).setTargetOpening(openValue_);
+    }
+  };
+  open(left_, leftGripper_, "left");
+  open(right_, rightGripper_, "right");
+}
+
+std::string ViveHandBridge::gripperHoldingLabel(const HandState & hand) const
+{
+  if(!sakeContactHoldActive()) { return "n/a (no contact detection)"; }
+  if(hand.contactHold)
+  {
+    return fmt::format("HOLDING (stopped at {:.1f} deg)", mc_rtc::constants::toDeg(hand.contactHoldQ));
+  }
+  return "free";
 }
 
 void ViveHandBridge::updateDelayedInputs()

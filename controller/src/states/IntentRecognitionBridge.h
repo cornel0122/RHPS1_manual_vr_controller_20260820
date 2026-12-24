@@ -78,6 +78,9 @@ private:
   bool allowMissingFrame_ = false;
   bool ownsRclcpp_ = false;
   bool hasPacket_ = false;
+  // Between-trial reset (written by ViveHandBridge): drop the last intent packets.
+  std::string experimentResetKey_ = "ANA::Experiment::reset_count";
+  int lastExperimentResetCount_ = -1;
   bool packetFrameSafe_ = false;
   bool assistanceDataReady_ = false;
   bool warnedUnsafeFrame_ = false;
