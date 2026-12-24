@@ -57,8 +57,11 @@ set(AVATAR_GRIPPER_PROFILE "sake2")
 set(AVATAR_GRIPPER_EXPECTED_ACTIVE_JOINTS 1)
 set(AVATAR_GRIPPER_CONTROL_MODE "analog_trigger")
 set(AVATAR_GRASP_NOTIFICATION_INPUT "grip")
-set(AVATAR_GRIPPER_OPEN_VALUE "1.0")
-set(AVATAR_GRIPPER_CLOSED_VALUE "0.0")
+# Sake2 trigger range (2026-12-24): released = 70 % open, fully pulled = 10 % open.
+# Fully open fingers sweep too much space during teleoperation; never closing to 0 avoids
+# the two finger pairs pressing on each other.
+set(AVATAR_GRIPPER_OPEN_VALUE "0.70")
+set(AVATAR_GRIPPER_CLOSED_VALUE "0.10")
 set(AVATAR_GRIPPER_VMAX_PERCENT "0.25")
 set(AVATAR_LEFT_HAND_ORIENTATION_OFFSET_RPY_DEG "0.0, 0.0, 0.0")
 set(AVATAR_RIGHT_HAND_ORIENTATION_OFFSET_RPY_DEG "0.0, 0.0, 0.0")
