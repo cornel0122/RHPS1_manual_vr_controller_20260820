@@ -197,6 +197,17 @@ private:
   void onExperimentTrialEvent(const std_msgs::msg::String::SharedPtr msg);
   void requestExperimentReset(const std::string & reason);
   void openGrippersForReset(mc_control::fsm::Controller & ctl);
+  // Drops grasp/contact state of one hand; optionally commands the open target.
+  void releaseHandGripper(mc_control::fsm::Controller & ctl,
+                          HandState & hand,
+                          const std::string & gripperName,
+                          const std::string & side,
+                          bool commandOpen);
+  bool gripperRestartAvailable() const;
+  void pressGripperRestart(const std::string & side);
+  void processGripperRestart(mc_control::fsm::Controller & ctl);
+  void pollGripperRestartStatus(mc_control::fsm::Controller & ctl);
+  std::string gripperRestartHelperLabel() const;
   std::string gripperHoldingLabel(const HandState & hand) const;
   void updateDelayedInputs();
   double now() const;
@@ -378,6 +389,29 @@ private:
   bool experimentStartPermitted_ = false;
   bool experimentStartBlockedLogged_ = false;
   std::string experimentStartStatus_ = "";
+  // Sake2 single-hand driver restart: RViz writes a request file, a helper on the same PC
+  // (control_pc/gripper_restart_helper.py) restarts that driver and writes a status file.
+  bool gripperRestartEnabled_ = true;
+  std::string gripperRestartRequestFile_ = "/tmp/ana_gripper_restart_request.json";
+  std::string gripperRestartStatusFile_ = "/tmp/ana_gripper_restart_status.json";
+  double gripperRestartConfirmWindow_ = 5.0;
+  double gripperRestartCooldown_ = 5.0;
+  double gripperRestartAnswerTimeout_ = 5.0;
+  double gripperRestartPollPeriod_ = 0.5;
+  std::string gripperRestartArmedSide_ = "";
+  double gripperRestartArmedTime_ = -1.0;
+  std::string gripperRestartPendingSide_ = "";
+  int gripperRestartSeq_ = 0;
+  std::string gripperRestartRunId_ = "";
+  std::string gripperRestartLastId_ = "";
+  std::string gripperRestartLastSide_ = "";
+  double gripperRestartLastRequestTime_ = -1.0e9;
+  double gripperRestartLastPoll_ = -1.0e9;
+  bool gripperRestartAnswered_ = true;
+  std::string gripperRestartLastState_ = "";
+  std::string gripperRestartStatus_ = "no request yet";
+  double gripperRestartHelperTime_ = 0.0;
+  std::string gripperRestartHelperMode_ = "";
 
   HandState left_;
   HandState right_;

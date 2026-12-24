@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Control PC (Sake2 only): serve the RViz Avatar/Experiment "Restart LEFT/RIGHT gripper driver" buttons.
+#
+#   ./run_gripper_restart_helper                 # mode leash, ~/sake_patch/v4/sake_v4.sh (asks the sudo password once)
+#   ./run_gripper_restart_helper --dry-run       # only prints the kill/start commands
+#   ./run_gripper_restart_helper --mode orig     # restart with the original driver instead
+#   ./run_gripper_restart_helper --leash 40      # pass LEASH to the script
+#
+# Keep it running in its own terminal (tmux) next to MC Control; Ctrl-C stops it.
+set -eo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT="${RHPS1_SAKE_SCRIPT:-$HOME/sake_patch/v4/sake_v4.sh}"
+
+if [[ $EUID -eq 0 ]]; then
+  exec python3 "$ROOT_DIR/gripper_restart_helper.py" --script "$SCRIPT" "$@"
+fi
+exec sudo python3 "$ROOT_DIR/gripper_restart_helper.py" --script "$SCRIPT" "$@"

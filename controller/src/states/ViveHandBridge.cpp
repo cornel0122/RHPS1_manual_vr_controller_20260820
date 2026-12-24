@@ -7,6 +7,9 @@
 #include <mc_rtc/logging.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <fstream>
 #include <limits>
 #include <cctype>
 #include <cmath>
@@ -148,6 +151,12 @@ void ViveHandBridge::configure(const mc_rtc::Configuration & config)
   config("experiment_reset_short_duration", experimentResetShortDuration_);
   experimentResetShortDuration_ = std::max(0.1, experimentResetShortDuration_);
   config("experiment_start_requires_permission", experimentStartRequiresPermission_);
+  config("gripper_restart_enabled", gripperRestartEnabled_);
+  config("gripper_restart_request_file", gripperRestartRequestFile_);
+  config("gripper_restart_status_file", gripperRestartStatusFile_);
+  config("gripper_restart_confirm_window", gripperRestartConfirmWindow_);
+  config("gripper_restart_cooldown", gripperRestartCooldown_);
+  config("gripper_restart_answer_timeout", gripperRestartAnswerTimeout_);
   loadExperimentConditions(config, false);
   config("auto_zero", autoZero_);
   config("require_initial_two_hand_reset", requireInitialTwoHandReset_);
@@ -997,6 +1006,20 @@ void ViveHandBridge::start(mc_control::fsm::Controller & ctl)
             }),
         mc_rtc::gui::Label("Start status", [this]() -> const std::string & { return experimentStartStatus_; }));
   }
+  if(gripperRestartAvailable())
+  {
+    // Press twice within the confirm window; the hand must be empty (the driver may recalibrate).
+    gripperRestartRunId_ = std::to_string(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    ctl.gui()->addElement(
+        this, {"Avatar", "Experiment"},
+        mc_rtc::gui::Label("Gripper restart helper", [this]() { return gripperRestartHelperLabel(); }),
+        mc_rtc::gui::Label("Gripper restart status", [this]() -> const std::string & { return gripperRestartStatus_; }),
+        mc_rtc::gui::Button("Restart LEFT gripper driver (press twice, empty hand)",
+                            [this]() { pressGripperRestart("left"); }),
+        mc_rtc::gui::Button("Restart RIGHT gripper driver (press twice, empty hand)",
+                            [this]() { pressGripperRestart("right"); }));
+  }
 
   // 实验日志记录实际运行参数，便于区分无延迟和有延迟试次。
   const std::string experimentLogPrefix = name() + "_experiment_";
@@ -1028,6 +1051,12 @@ void ViveHandBridge::start(mc_control::fsm::Controller & ctl)
                            [this]() -> const std::string & { return experimentTrialParticipant_; });
   ctl.logger().addLogEntry(experimentLogPrefix + "trial-target", this,
                            [this]() -> const std::string & { return experimentTrialTarget_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "gripper-restart-count", this,
+                           [this]() { return gripperRestartSeq_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "gripper-restart-side", this,
+                           [this]() -> const std::string & { return gripperRestartLastSide_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "gripper-restart-state", this,
+                           [this]() -> const std::string & { return gripperRestartLastState_; });
   ctl.logger().addLogEntry(experimentLogPrefix + "trial-outcome", this,
                            [this]() -> const std::string & { return experimentTrialOutcome_; });
   ctl.logger().addLogEntry(experimentLogPrefix + "linear-velocity-feedforward", this,
@@ -1095,6 +1124,7 @@ bool ViveHandBridge::run(mc_control::fsm::Controller & ctl)
     bothMenuHoldProgress_ = 0.0;
   }
 
+  processGripperRestart(ctl);
   processExperimentReset(ctl);
   if(experimentResetActive_)
   {
@@ -2218,30 +2248,229 @@ void ViveHandBridge::requestExperimentReset(const std::string & reason)
 
 void ViveHandBridge::openGrippersForReset(mc_control::fsm::Controller & ctl)
 {
-  auto open = [&](HandState & hand, const std::string & gripperName, const std::string & side)
+  releaseHandGripper(ctl, left_, leftGripper_, "left", experimentResetOpensGrippers_);
+  releaseHandGripper(ctl, right_, rightGripper_, "right", experimentResetOpensGrippers_);
+}
+
+void ViveHandBridge::releaseHandGripper(mc_control::fsm::Controller & ctl,
+                                        HandState & hand,
+                                        const std::string & gripperName,
+                                        const std::string & side,
+                                        bool commandOpen)
+{
+  if(hand.contactHoldReported)
   {
-    if(hand.contactHoldReported)
-    {
-      publishGraspEvent(side, "contact_release", 0.0);
-      hand.contactHoldReported = false;
-    }
-    if(hand.gripperClosed || hand.graspConfirmed) { publishGraspEvent(side, "gripper_opened", 0.0); }
-    hand.contactHold = false;
-    hand.contactLagTime = 0.0;
-    hand.gripperClosed = false;
-    hand.graspConfirmed = false;
-    hand.analogOpeningInitialized = false;
-    hand.ringCommandQ.clear();
-    hand.ringProgressInitialized = false;
-    // Re-activated by the next start; until then the gripper keeps the open target below.
-    hand.gripperCommandActive = false;
-    if(experimentResetOpensGrippers_ && controlGrippers_ && hand.gripperReady && ctl.robot().hasGripper(gripperName))
-    {
-      ctl.robot().gripper(gripperName).setTargetOpening(openValue_);
-    }
+    publishGraspEvent(side, "contact_release", 0.0);
+    hand.contactHoldReported = false;
+  }
+  if(hand.gripperClosed || hand.graspConfirmed) { publishGraspEvent(side, "gripper_opened", 0.0); }
+  hand.contactHold = false;
+  hand.contactLagTime = 0.0;
+  hand.gripperClosed = false;
+  hand.graspConfirmed = false;
+  hand.analogOpeningInitialized = false;
+  hand.ringCommandQ.clear();
+  hand.ringProgressInitialized = false;
+  // Re-activated by the next start; until then the gripper keeps the open target below.
+  hand.gripperCommandActive = false;
+  if(commandOpen && controlGrippers_ && hand.gripperReady && ctl.robot().hasGripper(gripperName))
+  {
+    ctl.robot().gripper(gripperName).setTargetOpening(openValue_);
+  }
+}
+
+namespace
+{
+
+double wallTime()
+{
+  return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::string upperSide(const std::string & side)
+{
+  std::string out = side;
+  for(auto & c : out) { c = static_cast<char>(std::toupper(static_cast<unsigned char>(c))); }
+  return out;
+}
+
+} // namespace
+
+bool ViveHandBridge::gripperRestartAvailable() const
+{
+  return gripperRestartEnabled_ && controlGrippers_ && gripperProfile_ == "sake2";
+}
+
+void ViveHandBridge::pressGripperRestart(const std::string & side)
+{
+  if(gripperRestartArmedSide_ == side && gripperRestartArmedTime_ >= 0.0
+     && controlTime_ - gripperRestartArmedTime_ <= gripperRestartConfirmWindow_)
+  {
+    gripperRestartArmedSide_.clear();
+    gripperRestartArmedTime_ = -1.0;
+    gripperRestartPendingSide_ = side;
+    return;
+  }
+  gripperRestartArmedSide_ = side;
+  gripperRestartArmedTime_ = controlTime_;
+  gripperRestartStatus_ = fmt::format("press RESTART {} again within {:.0f} s to confirm (hand must be empty)",
+                                      upperSide(side), gripperRestartConfirmWindow_);
+}
+
+std::string ViveHandBridge::gripperRestartHelperLabel() const
+{
+  if(gripperRestartHelperTime_ <= 0.0)
+  {
+    return "NOT RUNNING (start control_pc/run_gripper_restart_helper on the Control PC)";
+  }
+  const double age = wallTime() - gripperRestartHelperTime_;
+  if(age > 5.0) { return fmt::format("NOT SEEN for {:.0f} s", age); }
+  return fmt::format("running (mode {})", gripperRestartHelperMode_.empty() ? "?" : gripperRestartHelperMode_);
+}
+
+void ViveHandBridge::processGripperRestart(mc_control::fsm::Controller & ctl)
+{
+  if(!gripperRestartAvailable()) { return; }
+  if(controlTime_ - gripperRestartLastPoll_ >= gripperRestartPollPeriod_)
+  {
+    gripperRestartLastPoll_ = controlTime_;
+    pollGripperRestartStatus(ctl);
+  }
+  if(!gripperRestartArmedSide_.empty() && controlTime_ - gripperRestartArmedTime_ > gripperRestartConfirmWindow_)
+  {
+    gripperRestartStatus_ = fmt::format("{} restart not confirmed (expired)", upperSide(gripperRestartArmedSide_));
+    gripperRestartArmedSide_.clear();
+    gripperRestartArmedTime_ = -1.0;
+  }
+  if(gripperRestartPendingSide_.empty()) { return; }
+  const std::string side = gripperRestartPendingSide_;
+  gripperRestartPendingSide_.clear();
+
+  auto reject = [&](const std::string & why)
+  {
+    gripperRestartStatus_ = fmt::format("{} restart rejected: {}", upperSide(side), why);
+    mc_rtc::log::warning("[{}] Gripper driver restart ({}) rejected: {}", name(), side, why);
   };
-  open(left_, leftGripper_, "left");
-  open(right_, rightGripper_, "right");
+  // A helper that died while running must not block the buttons for ever.
+  const bool restartBusy = gripperRestartLastState_ == "running"
+                           && controlTime_ - gripperRestartLastRequestTime_ < 60.0;
+  if(!gripperRestartAnswered_ || restartBusy)
+  {
+    reject(fmt::format("the {} restart is still in progress", gripperRestartLastSide_));
+    return;
+  }
+  if(controlTime_ - gripperRestartLastRequestTime_ < gripperRestartCooldown_)
+  {
+    reject(fmt::format("wait {:.0f} s between restarts",
+                       gripperRestartCooldown_ - (controlTime_ - gripperRestartLastRequestTime_)));
+    return;
+  }
+  if(gripperRestartHelperTime_ <= 0.0 || wallTime() - gripperRestartHelperTime_ > 5.0)
+  {
+    reject("helper not running on the Control PC");
+    return;
+  }
+
+  if(trackingStarted_)
+  {
+    pauseTracking();
+    ++pauseCount_;
+    mc_rtc::log::warning("[{}] Vive control paused for the {} gripper driver restart", name(), side);
+  }
+  if(experimentStartPermitted_)
+  {
+    experimentStartPermitted_ = false;
+    experimentStartBlockedLogged_ = false;
+    experimentStartStatus_ = "blocked: gripper driver restart";
+  }
+  // Open target first: the restarted driver re-arms towards it instead of closing again.
+  if(side == "left") { releaseHandGripper(ctl, left_, leftGripper_, side, true); }
+  else { releaseHandGripper(ctl, right_, rightGripper_, side, true); }
+
+  ++gripperRestartSeq_;
+  const std::string id = fmt::format("{}-{}", gripperRestartRunId_, gripperRestartSeq_);
+  const std::string tmp = gripperRestartRequestFile_ + ".tmp";
+  bool written = false;
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    if(out)
+    {
+      out << fmt::format("{{\"id\":\"{}\",\"side\":\"{}\",\"time\":{:.3f},\"source\":\"{}\"}}\n", id, side,
+                         wallTime(), jsonEscape(name()));
+      written = static_cast<bool>(out);
+    }
+  }
+  if(!written || std::rename(tmp.c_str(), gripperRestartRequestFile_.c_str()) != 0)
+  {
+    gripperRestartStatus_ = fmt::format("{} restart failed: cannot write {}", upperSide(side), gripperRestartRequestFile_);
+    mc_rtc::log::error("[{}] {}", name(), gripperRestartStatus_);
+    return;
+  }
+  gripperRestartLastId_ = id;
+  gripperRestartLastSide_ = side;
+  gripperRestartLastRequestTime_ = controlTime_;
+  gripperRestartAnswered_ = false;
+  gripperRestartLastState_ = "sent";
+  gripperRestartStatus_ = fmt::format("{}: request {} sent, waiting for the helper", upperSide(side), gripperRestartSeq_);
+  mc_rtc::log::warning("[{}] Gripper driver restart requested for the {} hand (request {})", name(), side, id);
+  publishExperimentState("gripper_restart_request:" + side);
+}
+
+void ViveHandBridge::pollGripperRestartStatus(mc_control::fsm::Controller & ctl)
+{
+  std::ifstream in(gripperRestartStatusFile_);
+  if(!in)
+  {
+    gripperRestartHelperTime_ = 0.0;
+  }
+  else
+  {
+    std::stringstream buffer;
+    buffer << in.rdbuf();
+    try
+    {
+      const auto status = mc_rtc::Configuration::fromData(buffer.str());
+      gripperRestartHelperTime_ = status("helper_time", 0.0);
+      gripperRestartHelperMode_ = status("helper_mode", std::string{});
+      const std::string id = status("id", std::string{});
+      const std::string state = status("state", std::string{});
+      if(!gripperRestartLastId_.empty() && id == gripperRestartLastId_ && !state.empty()
+         && state != gripperRestartLastState_)
+      {
+        const std::string message = status("message", std::string{});
+        gripperRestartLastState_ = state;
+        gripperRestartAnswered_ = true;
+        gripperRestartStatus_ = fmt::format("{}: {}{}{}", upperSide(gripperRestartLastSide_), state,
+                                            message.empty() ? "" : " - ", message);
+        if(state == "ok")
+        {
+          mc_rtc::log::success("[{}] Gripper driver restart {}: {}", name(), gripperRestartLastSide_, message);
+          // The old driver stopped the encoder; command the open target again for the new one.
+          auto & hand = gripperRestartLastSide_ == "left" ? left_ : right_;
+          const auto & gripperName = gripperRestartLastSide_ == "left" ? leftGripper_ : rightGripper_;
+          if(!hand.gripperCommandActive) { releaseHandGripper(ctl, hand, gripperName, gripperRestartLastSide_, true); }
+        }
+        else if(state == "running") { mc_rtc::log::info("[{}] Gripper driver restart running", name()); }
+        else
+        {
+          mc_rtc::log::error("[{}] Gripper driver restart {} {}: {}", name(), gripperRestartLastSide_, state, message);
+        }
+        publishExperimentState("gripper_restart_" + state + ":" + gripperRestartLastSide_);
+      }
+    }
+    catch(const std::exception &)
+    {
+      // Partial write or foreign content: try again at the next poll.
+    }
+  }
+  if(!gripperRestartAnswered_ && controlTime_ - gripperRestartLastRequestTime_ > gripperRestartAnswerTimeout_)
+  {
+    gripperRestartAnswered_ = true;
+    gripperRestartLastState_ = "no_answer";
+    gripperRestartStatus_ = fmt::format("{}: no answer from the helper within {:.0f} s (check its terminal)",
+                                        upperSide(gripperRestartLastSide_), gripperRestartAnswerTimeout_);
+    mc_rtc::log::error("[{}] {}", name(), gripperRestartStatus_);
+  }
 }
 
 std::string ViveHandBridge::gripperHoldingLabel(const HandState & hand) const

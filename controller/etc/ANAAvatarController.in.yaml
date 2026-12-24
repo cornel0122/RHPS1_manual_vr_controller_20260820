@@ -1439,6 +1439,14 @@ states:
     experiment_reset_pauses_tracking: true
     # The two-hand menu start is accepted only after "Participant may start" is ticked in RViz.
     experiment_start_requires_permission: true
+    # Sake2 only: RViz "Restart LEFT/RIGHT gripper driver" (press twice) pauses, opens that hand and
+    # asks control_pc/gripper_restart_helper.py (same PC, files below) to restart that driver.
+    gripper_restart_enabled: true
+    gripper_restart_request_file: "/tmp/ana_gripper_restart_request.json"
+    gripper_restart_status_file: "/tmp/ana_gripper_restart_status.json"
+    gripper_restart_confirm_window: 5.0
+    gripper_restart_cooldown: 5.0
+    gripper_restart_answer_timeout: 5.0
 
   # HMD rotation follows the same runtime condition as the hand/arm input.
   # Camera images remain on the independent ZED/overlay path and are never delayed here.
