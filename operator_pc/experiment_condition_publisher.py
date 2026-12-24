@@ -14,9 +14,9 @@ CONDITIONS = {
     1: "no delay / no assistance",
     2: "no delay / HMM pre-grasp (right)",
     3: "no delay / CHMM pre+post-grasp (both)",
-    4: "1.5 s round trip / no assistance",
-    5: "1.5 s round trip / HMM pre-grasp (right)",
-    6: "1.5 s round trip / CHMM pre+post-grasp (both)",
+    4: "1.5 s delay / no assistance",
+    5: "1.5 s delay / HMM pre-grasp (right)",
+    6: "1.5 s delay / CHMM pre+post-grasp (both)",
 }
 
 

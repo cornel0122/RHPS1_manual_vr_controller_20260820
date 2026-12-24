@@ -1420,17 +1420,17 @@ states:
     experiment_state_topic: "/ana/experiment_state"
     # Only used when experiment_conditions is absent (legacy 4-condition design).
     experiment_delayed_input_seconds: 1.5
-    # Six runtime conditions (2026-12-24): delay {0, 1.5 s round trip} x assistance.
+    # Six runtime conditions (2026-12-24): delay {0, 1.5 s} x assistance.
     # command_delay delays the VIVE hand/arm/HMD commands here; video_delay is applied to the HMD
-    # image on the Operator PC. The operator perceives command_delay + video_delay.
+    # image on the Operator PC (both 1.5 s: the operator sees an own motion 3 s later).
     # assistance: none | pre_grasp | pre_and_post_grasp; hands: right | both; intent_model: none | hmm | chmm.
     experiment_conditions:
-      - {id: 1, command_delay: 0.0, video_delay: 0.0, assistance: none, hands: right, intent_model: none}
-      - {id: 2, command_delay: 0.0, video_delay: 0.0, assistance: pre_grasp, hands: right, intent_model: hmm}
-      - {id: 3, command_delay: 0.0, video_delay: 0.0, assistance: pre_and_post_grasp, hands: both, intent_model: chmm}
-      - {id: 4, command_delay: 0.75, video_delay: 0.75, assistance: none, hands: right, intent_model: none}
-      - {id: 5, command_delay: 0.75, video_delay: 0.75, assistance: pre_grasp, hands: right, intent_model: hmm}
-      - {id: 6, command_delay: 0.75, video_delay: 0.75, assistance: pre_and_post_grasp, hands: both, intent_model: chmm}
+      - {id: 1, name: "no delay / no assistance", command_delay: 0.0, video_delay: 0.0, assistance: none, hands: right, intent_model: none}
+      - {id: 2, name: "no delay / HMM pre-grasp (right)", command_delay: 0.0, video_delay: 0.0, assistance: pre_grasp, hands: right, intent_model: hmm}
+      - {id: 3, name: "no delay / CHMM pre+post-grasp (both)", command_delay: 0.0, video_delay: 0.0, assistance: pre_and_post_grasp, hands: both, intent_model: chmm}
+      - {id: 4, name: "1.5 s delay / no assistance", command_delay: 1.5, video_delay: 1.5, assistance: none, hands: right, intent_model: none}
+      - {id: 5, name: "1.5 s delay / HMM pre-grasp (right)", command_delay: 1.5, video_delay: 1.5, assistance: pre_grasp, hands: right, intent_model: hmm}
+      - {id: 6, name: "1.5 s delay / CHMM pre+post-grasp (both)", command_delay: 1.5, video_delay: 1.5, assistance: pre_and_post_grasp, hands: both, intent_model: chmm}
     # A new condition pauses, returns to the start pose, opens the grippers and clears the assistance.
     experiment_reset_on_condition: true
     # Conditions change only between trials: while tracking is RUNNING a new condition is rejected.

@@ -5,6 +5,9 @@
 #   depth    : /rtgr/robot/head_camera/depth/image_raw   (32FC1 metres, NEURAL depth on this PC's GPU)
 #   intrinsics: /rtgr/robot/head_camera/camera_info
 # RHPS1_ZED_DEPTH=0 publishes only the HMD JPEG (no GPU depth).
+# HMD delay (formal experiment): RHPS1_HMD_VIDEO_DELAY unset = follow video_delay of /ana/experiment_state
+# (forwarded by run_rtgr_domain_forwarder); a number fixes it in s (0 = never delayed). The RGB/depth for the
+# intent recogniser are never delayed.
 # RHPS1_ZED_DEPTH_FPS (default 10, 0 = every frame) caps depth/RGB/camera_info; the HMD JPEG stays at full rate.
 #
 # Images stay on a LOCAL ROS domain (201, CycloneDDS, localhost only). They must not go over the VIVE
@@ -52,6 +55,7 @@ exec python3 "$ROOT_DIR/zed_stream_ros2_publisher.py" \
   --hmd-height "${RHPS1_ZED_HMD_HEIGHT:-720}" \
   --frame-id "$FRAME_ID" \
   --fps "$FPS" \
+  --hmd-delay "${RHPS1_HMD_VIDEO_DELAY:--1}" \
   "${DEPTH_ARGS[@]}" \
   ${RHPS1_ZED_DESKTOP_PREVIEW:+--preview} \
   "$@"

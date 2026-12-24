@@ -3,7 +3,8 @@
 
 Publishes, each optional:
   --topic              raw BGRA Image (desktop tools; "" or --no-raw to disable)
-  --compressed-topic   JPEG CompressedImage for the HMD overlay (--hmd-width x --hmd-height)
+  --compressed-topic   JPEG CompressedImage for the HMD overlay (--hmd-width x --hmd-height),
+                       delayed by --hmd-delay (default: video_delay of /ana/experiment_state)
   --inference-topic / --depth-topic / --camera-info-topic
                        RGB + metric depth (ZED NEURAL depth computed on this PC) + CameraInfo for the
                        Cornel intent recogniser, at --inference-width x --inference-height
@@ -21,8 +22,11 @@ import numpy as np
 import rclpy
 from cv_bridge import CvBridge
 from rclpy.node import Node
-from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image
+from std_msgs.msg import String
+
+from hmd_delay import DelayedFrameBuffer, video_delay_from_state
 
 
 def load_zed_sdk():
@@ -62,6 +66,9 @@ class ZedStreamPublisher(Node):
         inference_width=640,
         inference_height=360,
         depth_fps=0.0,
+        hmd_delay=-1.0,
+        hmd_delay_max=3.0,
+        experiment_state_topic="/ana/experiment_state",
     ):
         super().__init__("rhps1_zed_stream_ros2_publisher")
         self.sl = sl
@@ -82,6 +89,11 @@ class ZedStreamPublisher(Node):
         self.next_depth_due = 0.0
         self.frames = 0
         self.depth_frames = 0
+        # HMD image delay: fixed (>= 0) or following the experiment condition (< 0).
+        self.hmd_delay_max = max(float(hmd_delay_max), 0.0)
+        self.hmd_delay_follows_experiment = hmd_delay < 0.0
+        self.hmd_delay = 0.0 if self.hmd_delay_follows_experiment else min(float(hmd_delay), self.hmd_delay_max)
+        self.hmd_buffer = DelayedFrameBuffer(window=self.hmd_delay_max + 0.5)
 
         host, port = split_endpoint(endpoint)
         init = sl.InitParameters()
@@ -114,6 +126,15 @@ class ZedStreamPublisher(Node):
             self.depth_publisher = self.create_publisher(Image, depth_topic, qos)
             self.camera_info_publisher = self.create_publisher(CameraInfo, camera_info_topic, qos)
 
+        if self.compressed_publisher is not None and self.hmd_delay_follows_experiment and experiment_state_topic:
+            latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                 durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            self.create_subscription(String, experiment_state_topic, self._on_experiment_state, latched)
+            self.get_logger().info(f"HMD image delay follows video_delay on {experiment_state_topic} "
+                                   f"(max {self.hmd_delay_max:.1f} s; needs run_rtgr_domain_forwarder)")
+        elif self.compressed_publisher is not None:
+            self.get_logger().info(f"HMD image delay fixed at {self.hmd_delay:.2f} s")
+
         self.runtime = sl.RuntimeParameters()
         self.image = sl.Mat()
         self.depth = sl.Mat()
@@ -131,6 +152,12 @@ class ZedStreamPublisher(Node):
                 f"{inference_topic}, {depth_topic}, {camera_info_topic} "
                 f"at {self.inference_width}x{self.inference_height}"
             )
+
+    def _on_experiment_state(self, msg):
+        delay = video_delay_from_state(msg.data, self.hmd_delay, self.hmd_delay_max)
+        if delay != self.hmd_delay:
+            self.get_logger().info(f"HMD image delay {self.hmd_delay:.2f} s -> {delay:.2f} s")
+            self.hmd_delay = delay
 
     def _camera_info_message(self, stamp, source_width, source_height):
         sx = self.inference_width / float(max(source_width, 1))
@@ -199,7 +226,11 @@ class ZedStreamPublisher(Node):
                 compressed.header.frame_id = self.frame_id
                 compressed.format = "jpeg"
                 compressed.data = jpeg.tobytes()
-                self.compressed_publisher.publish(compressed)
+                # The header keeps the capture time; the HMD gets the frame hmd_delay s later.
+                self.hmd_buffer.push(now, compressed)
+                delayed = self.hmd_buffer.pop_due(now, self.hmd_delay)
+                if delayed is not None:
+                    self.compressed_publisher.publish(delayed)
 
         if depth_due:
             # Never fall more than one period behind (e.g. after a stream stall).
@@ -276,6 +307,10 @@ def main():
     parser.add_argument("--compressed-max-width", type=int, default=0,
                         help="Alias kept for older launchers: HMD JPEG width with 16:9 height (overrides --hmd-*).")
     parser.add_argument("--preview", action="store_true", help="Also show the received image on the desktop.")
+    parser.add_argument("--hmd-delay", type=float, default=-1.0,
+                        help="HMD JPEG delay in s; < 0 follows video_delay of --experiment-state-topic.")
+    parser.add_argument("--hmd-delay-max", type=float, default=3.0, help="Upper bound of the HMD delay in s.")
+    parser.add_argument("--experiment-state-topic", default="/ana/experiment_state")
     args = parser.parse_args()
     if args.no_raw:
         args.topic = ""
@@ -297,6 +332,9 @@ def main():
         inference_width=args.inference_width,
         inference_height=args.inference_height,
         depth_fps=args.depth_fps,
+        hmd_delay=args.hmd_delay,
+        hmd_delay_max=args.hmd_delay_max,
+        experiment_state_topic=args.experiment_state_topic,
     )
     stop = threading.Event()
 
