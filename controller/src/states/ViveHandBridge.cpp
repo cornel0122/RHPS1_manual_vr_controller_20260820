@@ -136,6 +136,7 @@ void ViveHandBridge::configure(const mc_rtc::Configuration & config)
   config("experiment_delayed_input_seconds", experimentDelayedInputSeconds_);
   experimentDelayedInputSeconds_ = std::max(0.0, experimentDelayedInputSeconds_);
   config("experiment_state_topic", experimentStateTopic_);
+  config("experiment_trial_topic", experimentTrialTopic_);
   config("experiment_reset_on_condition", experimentResetOnCondition_);
   config("experiment_reject_condition_while_running", experimentRejectConditionWhileRunning_);
   config("experiment_reset_opens_grippers", experimentResetOpensGrippers_);
@@ -595,6 +596,9 @@ void ViveHandBridge::start(mc_control::fsm::Controller & ctl)
         experimentCommandTopic_, qos, [this](const std_msgs::msg::String::SharedPtr msg) { onExperimentCommand(msg); });
     experimentAckPub_ = node_->create_publisher<std_msgs::msg::String>(experimentAckTopic_, qos);
     experimentStatePub_ = node_->create_publisher<std_msgs::msg::String>(experimentStateTopic_, qos);
+    experimentTrialSub_ = node_->create_subscription<std_msgs::msg::String>(
+        experimentTrialTopic_, 20,
+        [this](const std_msgs::msg::String::SharedPtr msg) { onExperimentTrialEvent(msg); });
     mc_rtc::log::info("[{}] Waiting for experiment condition 1-{} on {} (acknowledged on {}, state on {})", name(),
                       experimentConditions_.size(), experimentCommandTopic_, experimentAckTopic_,
                       experimentStateTopic_);
@@ -957,6 +961,14 @@ void ViveHandBridge::start(mc_control::fsm::Controller & ctl)
       mc_rtc::gui::Label("Assistance", [this]()
                          { return fmt::format("{} ({}), model {}", experimentAssistanceScope_,
                                               experimentAssistanceHands_, experimentIntentModel_); }),
+      mc_rtc::gui::Label("Trial", [this]()
+                         {
+                           if(experimentTrialNumber_ == 0) { return std::string("-"); }
+                           return fmt::format("{} #{} {} (target {})", experimentTrialParticipant_,
+                                              experimentTrialNumber_,
+                                              experimentTrialActive_ ? "RUNNING" : experimentTrialOutcome_,
+                                              experimentTrialTarget_.empty() ? "-" : experimentTrialTarget_);
+                         }),
       mc_rtc::gui::Label("Left gripper", [this]() { return gripperHoldingLabel(left_); }),
       mc_rtc::gui::Label("Right gripper", [this]() { return gripperHoldingLabel(right_); }),
       mc_rtc::gui::Label("Reset target", []() { return std::string("controller start pose (after sweep)"); }),
@@ -1010,6 +1022,14 @@ void ViveHandBridge::start(mc_control::fsm::Controller & ctl)
   ctl.logger().addLogEntry(experimentLogPrefix + "reset-count", this, [this]() { return experimentResetCount_; });
   ctl.logger().addLogEntry(experimentLogPrefix + "start-permitted", this,
                            [this]() { return experimentStartPermitted_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "trial-number", this, [this]() { return experimentTrialNumber_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "trial-active", this, [this]() { return experimentTrialActive_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "trial-participant", this,
+                           [this]() -> const std::string & { return experimentTrialParticipant_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "trial-target", this,
+                           [this]() -> const std::string & { return experimentTrialTarget_; });
+  ctl.logger().addLogEntry(experimentLogPrefix + "trial-outcome", this,
+                           [this]() -> const std::string & { return experimentTrialOutcome_; });
   ctl.logger().addLogEntry(experimentLogPrefix + "linear-velocity-feedforward", this,
                            [this]() { return useLinearVelocityFeedforward_; });
   ctl.logger().addLogEntry(experimentLogPrefix + "angular-velocity-feedforward", this,
@@ -2166,6 +2186,28 @@ void ViveHandBridge::publishExperimentState(const std::string & event)
       experimentAssistanceHands_, experimentIntentModel_, experimentResetCount_,
       experimentStartPermitted_ ? "true" : "false", controlStateName());
   experimentStatePub_->publish(msg);
+}
+
+void ViveHandBridge::onExperimentTrialEvent(const std_msgs::msg::String::SharedPtr msg)
+{
+  try
+  {
+    const auto event = mc_rtc::Configuration::fromData(msg->data);
+    const std::string kind = event("event", std::string{});
+    if(kind != "begin" && kind != "end") { return; }
+    experimentTrialNumber_ = event("trial", 0);
+    experimentTrialParticipant_ = event("participant", std::string{});
+    experimentTrialTarget_ = event("target", std::string{});
+    experimentTrialActive_ = kind == "begin";
+    experimentTrialOutcome_ = kind == "end" ? event("outcome", std::string{}) : std::string{};
+    mc_rtc::log::info("[{}] Trial {} #{} {} (target {}{}{})", name(), experimentTrialParticipant_,
+                      experimentTrialNumber_, kind, experimentTrialTarget_, kind == "end" ? ", " : "",
+                      experimentTrialOutcome_);
+  }
+  catch(const std::exception & e)
+  {
+    mc_rtc::log::warning("[{}] Ignoring trial event '{}': {}", name(), msg->data, e.what());
+  }
 }
 
 void ViveHandBridge::requestExperimentReset(const std::string & reason)

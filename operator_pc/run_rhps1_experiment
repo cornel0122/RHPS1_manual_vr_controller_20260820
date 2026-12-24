@@ -3,14 +3,14 @@ set -eo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [[ $# -lt 1 || ! "$1" =~ ^[1-4]$ ]]; then
+if [[ $# -lt 1 || ! "$1" =~ ^[1-6]$ ]]; then
   cat >&2 <<'EOF'
 Usage: ./run_rhps1_experiment CONDITION [Vive talker arguments...]
 
   1  no delay, no assistance
-  2  no delay, assistance enabled
-  3  1.5 s delay, no assistance
-  4  1.5 s delay, assistance enabled
+  2  no delay, HMM pre-grasp assistance (right hand)
+  3  no delay, CHMM pre+post-grasp assistance (both hands)
+  4-6  as 1-3 with a 1.5 s round trip (0.75 s command + 0.75 s video)
 EOF
   exit 2
 fi

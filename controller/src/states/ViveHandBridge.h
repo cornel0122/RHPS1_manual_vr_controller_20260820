@@ -194,6 +194,7 @@ private:
   const ExperimentConditionSpec * findExperimentCondition(int condition) const;
   void loadExperimentConditions(const mc_rtc::Configuration & config, bool legacyConditionsAllowed);
   void publishExperimentState(const std::string & event);
+  void onExperimentTrialEvent(const std_msgs::msg::String::SharedPtr msg);
   void requestExperimentReset(const std::string & reason);
   void openGrippersForReset(mc_control::fsm::Controller & ctl);
   std::string gripperHoldingLabel(const HandState & hand) const;
@@ -393,6 +394,14 @@ private:
   // JSON snapshot of the condition, reset counter and start permission (transient_local).
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr experimentStatePub_;
   std::string experimentStateTopic_ = "/ana/experiment_state";
+  // Trial events from the Operator PC console, copied into the controller log.
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr experimentTrialSub_;
+  std::string experimentTrialTopic_ = "/ana/experiment_trial_event";
+  int experimentTrialNumber_ = 0;
+  bool experimentTrialActive_ = false;
+  std::string experimentTrialParticipant_ = "";
+  std::string experimentTrialTarget_ = "";
+  std::string experimentTrialOutcome_ = "";
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr controlModeSub_;
 
   std::string leftTaskName_ = "ANA::LeftHandRetargetingTask";

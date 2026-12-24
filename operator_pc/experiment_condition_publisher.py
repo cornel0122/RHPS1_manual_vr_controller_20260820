@@ -9,11 +9,14 @@ from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPo
 from std_msgs.msg import String
 
 
+# Must match experiment_conditions in controller/etc/ANAAvatarController.in.yaml.
 CONDITIONS = {
-    1: "no-delay / no-assistance",
-    2: "no-delay / assistance",
-    3: "1.5s-delay / no-assistance",
-    4: "1.5s-delay / assistance",
+    1: "no delay / no assistance",
+    2: "no delay / HMM pre-grasp (right)",
+    3: "no delay / CHMM pre+post-grasp (both)",
+    4: "1.5 s round trip / no assistance",
+    5: "1.5 s round trip / HMM pre-grasp (right)",
+    6: "1.5 s round trip / CHMM pre+post-grasp (both)",
 }
 
 

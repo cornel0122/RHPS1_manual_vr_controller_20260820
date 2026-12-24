@@ -8,6 +8,8 @@ localhost UDP:
     /rtgr/robot/camera_pose            ->     /rtgr/robot/camera_pose
     /rtgr/robot/right_hand_point_camera ->    /rtgr/robot/right_hand_point_camera
     /rtgr/robot/left_hand_point_camera  ->    /rtgr/robot/left_hand_point_camera
+    /ana/experiment_state               ->    /ana/experiment_state (latched)
+    /ana/experiment_trial_event         ->    /ana/experiment_trial_event
     /goal_beliefs                       <-    /goal_beliefs
     /left_goal_beliefs                  <-    /left_goal_beliefs
 
@@ -23,7 +25,7 @@ import socket
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from rclpy.qos import QoSProfile
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rosidl_runtime_py.convert import message_to_ordereddict
 from rosidl_runtime_py.set_message import set_message_fields
 from rosidl_runtime_py.utilities import get_message
@@ -35,9 +37,13 @@ TOPICS = [
     ("/rtgr/robot/left_hand_point_camera", "geometry_msgs/msg/PointStamped", "up"),
     ("/rtgr/robot/right_hand_actual_point_camera", "geometry_msgs/msg/PointStamped", "up"),
     ("/rtgr/operator/grasp_events", "std_msgs/msg/String", "up"),
+    ("/ana/experiment_state", "std_msgs/msg/String", "up"),
+    ("/ana/experiment_trial_event", "std_msgs/msg/String", "up"),
     ("/goal_beliefs", "std_msgs/msg/String", "down"),
     ("/left_goal_beliefs", "std_msgs/msg/String", "down"),
 ]
+# Latched on both sides, so a recogniser started later still gets the current condition.
+LATCHED = {"/ana/experiment_state"}
 
 
 class Forwarder(Node):
@@ -50,6 +56,8 @@ class Forwarder(Node):
         self.sock.bind(("127.0.0.1", recv_port))
         self.sock.setblocking(False)
         qos = QoSProfile(depth=5)
+        latched_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                                 durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.types = {}
         self.pubs = {}
         self.sent = {}
@@ -57,11 +65,12 @@ class Forwarder(Node):
         for topic, type_name, direction in TOPICS:
             msg_type = get_message(type_name)
             self.types[topic] = msg_type
+            topic_qos = latched_qos if topic in LATCHED else qos
             if direction == self.out_dir:
-                self.create_subscription(msg_type, topic, lambda m, t=topic: self.forward(t, m), qos)
+                self.create_subscription(msg_type, topic, lambda m, t=topic: self.forward(t, m), topic_qos)
                 self.sent[topic] = 0
             else:
-                self.pubs[topic] = self.create_publisher(msg_type, topic, qos)
+                self.pubs[topic] = self.create_publisher(msg_type, topic, topic_qos)
                 self.received[topic] = 0
         self.create_timer(0.005, self.poll)
         if stats_period > 0:
