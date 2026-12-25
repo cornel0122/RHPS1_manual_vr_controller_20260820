@@ -2377,7 +2377,8 @@ void ViveHandBridge::processGripperRestart(mc_control::fsm::Controller & ctl)
     ++pauseCount_;
     mc_rtc::log::warning("[{}] Vive control paused for the {} gripper driver restart", name(), side);
   }
-  if(experimentStartPermitted_)
+  // Only the experiment variants gate the start; elsewhere there is no checkbox to grant it again.
+  if(experimentStartRequiresPermission_ && experimentStartPermitted_)
   {
     experimentStartPermitted_ = false;
     experimentStartBlockedLogged_ = false;
