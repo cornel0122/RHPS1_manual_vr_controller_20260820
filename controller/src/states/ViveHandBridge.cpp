@@ -1652,6 +1652,7 @@ void ViveHandBridge::applyPendingExperimentCommand(mc_control::fsm::Controller &
   experimentVideoDelay_ = spec->videoDelay;
   experimentConditionReceived_ = true;
   pendingExperimentCommand_ = false;
+  headZeroPendingForSession_ = true;
   if(experimentStartRequiresPermission_)
   {
     experimentStartPermitted_ = false;
@@ -1748,8 +1749,9 @@ bool ViveHandBridge::startOrResumeTracking(mc_control::fsm::Controller & ctl)
       return false;
     }
   }
-  if(directWaistControl_ && firstStart)
+  if(directWaistControl_ && (firstStart || headZeroPendingForSession_))
   {
+    headZeroPendingForSession_ = false;
     const std::string headZeroRequestKey = "ANA::ViveHeadBridge::zero_request";
     if(ctl.datastore().has(headZeroRequestKey))
     {

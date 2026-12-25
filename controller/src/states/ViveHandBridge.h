@@ -309,6 +309,8 @@ private:
   std::string activeSide_ = "both";
   bool trackingStarted_ = false;
   bool trackingEverStarted_ = false;
+  // A new experiment session un-zeroes the head bridge; the next start asks it for a fresh zero.
+  bool headZeroPendingForSession_ = false;
   bool trackingPaused_ = false;
   bool initialLeftResetSeen_ = false;
   bool initialRightResetSeen_ = false;
