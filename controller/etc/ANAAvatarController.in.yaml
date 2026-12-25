@@ -1323,16 +1323,21 @@ states:
       release: 0
       # Sake2 0.25 (mc_rtc default; 0.05 took 5-6 s to close on 2026-12-14), LEAP 0.05.
       vmaxPercent: @AVATAR_GRIPPER_VMAX_PERCENT@
-    # Sake2 only: once the fingers are blocked (encoder more open than the command by threshold_deg and
-    # moving less than stall_motion_deg for lag_time s), hold squeeze_deg past the contact instead of
-    # pushing on with the trigger; release when the trigger opens beyond the held position.
-    # Guards against the Dynamixel overload shutdown seen on 2026-12-14. Only the first servo of each
-    # hand is measured by sake_gripper_controller, so the second finger pair is protected indirectly.
+    # Sake2 only: the hand counts as holding an object once the (interpolated) gripper command is at the
+    # closed end of the trigger range (opening <= command_max_opening) while the measured opening stays
+    # >= measured_min_opening, for lag_time s. It then reports contact_hold to the intent recogniser,
+    # holds up to squeeze_deg past the contact (never past the command), and releases when the trigger
+    # opens beyond the held position by release_hysteresis. Openings use the trigger scale (0.70 released,
+    # 0.10 fully pressed). RViz Avatar/Vive/"Grasp detection (Sake2)" shows both openings and edits the
+    # three values live. Only the first servo of each hand is measured: a close where only the second
+    # finger pair is blocked is not detected.
+    # 2026-12-25 logs: free closes end at 0.086-0.093, paper cup 0.118-0.119, large bottle 0.131-0.147;
+    # the driver may pause a free close at ~0.121 for up to ~1.2 s, hence lag_time 1.5.
     sake_contact_hold:
       enabled: true
-      threshold_deg: 8
-      lag_time: 0.1
-      stall_motion_deg: 1.0
+      command_max_opening: 0.118
+      measured_min_opening: 0.115
+      lag_time: 1.5
       squeeze_deg: 3
       release_hysteresis: 0.05
     # RViz-only LEAP grasp editor. Sliders never command hardware directly;

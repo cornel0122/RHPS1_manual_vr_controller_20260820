@@ -404,15 +404,15 @@ void ViveHandBridge::configure(const mc_rtc::Configuration & config)
   {
     const auto hold = config("sake_contact_hold");
     hold("enabled", sakeContactHoldEnabled_);
-    hold("threshold_deg", sakeContactHoldThresholdDeg_);
+    hold("command_max_opening", sakeContactHoldCommandMaxOpening_);
+    hold("measured_min_opening", sakeContactHoldMeasuredMinOpening_);
     hold("lag_time", sakeContactHoldLagTime_);
-    hold("stall_motion_deg", sakeContactHoldStallMotionDeg_);
     hold("squeeze_deg", sakeContactHoldSqueezeDeg_);
     hold("release_hysteresis", sakeContactHoldReleaseHysteresis_);
   }
-  sakeContactHoldThresholdDeg_ = std::max(0.5, sakeContactHoldThresholdDeg_);
+  sakeContactHoldCommandMaxOpening_ = std::clamp(sakeContactHoldCommandMaxOpening_, 0.0, 1.0);
+  sakeContactHoldMeasuredMinOpening_ = std::clamp(sakeContactHoldMeasuredMinOpening_, 0.0, 1.0);
   sakeContactHoldLagTime_ = std::max(0.0, sakeContactHoldLagTime_);
-  sakeContactHoldStallMotionDeg_ = std::max(0.0, sakeContactHoldStallMotionDeg_);
   sakeContactHoldSqueezeDeg_ = std::max(0.0, sakeContactHoldSqueezeDeg_);
   sakeContactHoldReleaseHysteresis_ = std::clamp(sakeContactHoldReleaseHysteresis_, 0.0, 0.5);
   config("adhesion_open_value", adhesionOpenValue_);
@@ -529,10 +529,41 @@ void ViveHandBridge::start(mc_control::fsm::Controller & ctl)
     if(rightEnabled()) { prepareGripper(right_, rightGripper_, rightGripperJoint_, "right"); }
     if(sakeContactHoldActive())
     {
-      mc_rtc::log::info("[{}] Sake2 contact hold: threshold={:.1f}deg, lag_time={:.2f}s, squeeze={:.1f}deg", name(),
-                        sakeContactHoldThresholdDeg_, sakeContactHoldLagTime_, sakeContactHoldSqueezeDeg_);
+      mc_rtc::log::info("[{}] Sake2 contact hold: command opening <= {:.3f} and measured opening >= {:.3f} for "
+                        "{:.2f}s, squeeze={:.1f}deg",
+                        name(), sakeContactHoldCommandMaxOpening_, sakeContactHoldMeasuredMinOpening_,
+                        sakeContactHoldLagTime_, sakeContactHoldSqueezeDeg_);
       ctl.logger().addLogEntry(name() + "_left_contact_hold", this, [this]() { return left_.contactHold; });
       ctl.logger().addLogEntry(name() + "_right_contact_hold", this, [this]() { return right_.contactHold; });
+      ctl.logger().addLogEntry(name() + "_left_gripper_command_opening", this,
+                               [this]() { return left_.contactCommandOpening; });
+      ctl.logger().addLogEntry(name() + "_left_gripper_measured_opening", this,
+                               [this]() { return left_.contactMeasuredOpening; });
+      ctl.logger().addLogEntry(name() + "_right_gripper_command_opening", this,
+                               [this]() { return right_.contactCommandOpening; });
+      ctl.logger().addLogEntry(name() + "_right_gripper_measured_opening", this,
+                               [this]() { return right_.contactMeasuredOpening; });
+      ctl.gui()->addElement(
+          this, {"Avatar", "Vive", "Grasp detection (Sake2)"},
+          mc_rtc::gui::Label("Rule",
+                             []() {
+                               return std::string("held = command opening <= max AND measured opening >= min, "
+                                                  "for the hold time");
+                             }),
+          mc_rtc::gui::Label("Left command / measured opening",
+                             [this]() { return openingPairLabel(left_); }),
+          mc_rtc::gui::Label("Right command / measured opening",
+                             [this]() { return openingPairLabel(right_); }),
+          mc_rtc::gui::Label("Left", [this]() { return gripperHoldingLabel(left_); }),
+          mc_rtc::gui::Label("Right", [this]() { return gripperHoldingLabel(right_); }),
+          mc_rtc::gui::NumberInput(
+              "Command opening max (0-1)", [this]() { return sakeContactHoldCommandMaxOpening_; },
+              [this](double v) { sakeContactHoldCommandMaxOpening_ = std::clamp(v, 0.0, 1.0); }),
+          mc_rtc::gui::NumberInput(
+              "Measured opening min (0-1)", [this]() { return sakeContactHoldMeasuredMinOpening_; },
+              [this](double v) { sakeContactHoldMeasuredMinOpening_ = std::clamp(v, 0.0, 1.0); }),
+          mc_rtc::gui::NumberInput("Hold time [s]", [this]() { return sakeContactHoldLagTime_; },
+                                   [this](double v) { sakeContactHoldLagTime_ = std::max(0.0, v); }));
     }
   }
 
@@ -2474,6 +2505,14 @@ void ViveHandBridge::pollGripperRestartStatus(mc_control::fsm::Controller & ctl)
                                         upperSide(gripperRestartLastSide_), gripperRestartAnswerTimeout_);
     mc_rtc::log::error("[{}] {}", name(), gripperRestartStatus_);
   }
+}
+
+std::string ViveHandBridge::openingPairLabel(const HandState & hand) const
+{
+  if(std::isnan(hand.contactCommandOpening) || std::isnan(hand.contactMeasuredOpening)) { return "n/a"; }
+  return fmt::format("{:.1f} / {:.1f} (diff {:+.1f})", 100.0 * hand.contactCommandOpening,
+                     100.0 * hand.contactMeasuredOpening,
+                     100.0 * (hand.contactMeasuredOpening - hand.contactCommandOpening));
 }
 
 std::string ViveHandBridge::gripperHoldingLabel(const HandState & hand) const
@@ -4675,6 +4714,38 @@ bool ViveHandBridge::updateSakeContactHold(mc_control::fsm::Controller & ctl,
   const double encQ = encoders[static_cast<size_t>(hand.gripperEncoderIndex)];
   // mc_rtc opening grows with q unless the gripper limits are reversed.
   const double openDirQ = gripper.reversed() ? -1.0 : 1.0;
+  if(!hand.gripperRangeResolved)
+  {
+    // Same scale as mc_control::Gripper: 0 at closeP (lower limit, or upper when reversed), 1 at openP.
+    // The control robot keeps the gripper joint as a fixed joint (no limits), so read them from the output
+    // robot (canonical model) that mc_rtc builds the Gripper on. Without them the measured opening stays NaN.
+    hand.gripperRangeResolved = true;
+    const auto & robot = ctl.outputRobot(ctl.robot().name());
+    if(robot.hasJoint(active[0]))
+    {
+      const auto jIdx = static_cast<size_t>(robot.jointIndexByName(active[0]));
+      if(jIdx < robot.ql().size() && jIdx < robot.qu().size() && !robot.ql()[jIdx].empty()
+         && !robot.qu()[jIdx].empty() && std::isfinite(robot.ql()[jIdx][0]) && std::isfinite(robot.qu()[jIdx][0]))
+      {
+        hand.gripperCloseQ = gripper.reversed() ? robot.qu()[jIdx][0] : robot.ql()[jIdx][0];
+        hand.gripperOpenQ = gripper.reversed() ? robot.ql()[jIdx][0] : robot.qu()[jIdx][0];
+      }
+    }
+    if(std::isnan(hand.gripperCloseQ))
+    {
+      mc_rtc::log::warning("[{}] {} gripper joint {} has no usable limits; grasp detection disabled", name(), side,
+                           active[0]);
+    }
+    else
+    {
+      mc_rtc::log::info("[{}] {} gripper {} close q {:.4f}, open q {:.4f}", name(), side, active[0],
+                        hand.gripperCloseQ, hand.gripperOpenQ);
+    }
+  }
+  if(!std::isnan(hand.gripperCloseQ) && std::abs(hand.gripperOpenQ - hand.gripperCloseQ) > 1e-9)
+  {
+    hand.contactMeasuredOpening = (encQ - hand.gripperCloseQ) / (hand.gripperOpenQ - hand.gripperCloseQ);
+  }
 
   if(hand.contactHold)
   {
@@ -4694,26 +4765,30 @@ bool ViveHandBridge::updateSakeContactHold(mc_control::fsm::Controller & ctl,
   }
 
   const auto cmd = gripper.curPosition();
-  if(cmd.empty()) { return false; }
-  // Positive lag: the measured fingers are more open than the command (blocked while closing).
-  const double lag = (encQ - cmd[0]) * openDirQ;
-  if(lag > mc_rtc::constants::toRad(sakeContactHoldThresholdDeg_))
+  const auto cmdOpening = gripper.curOpening();
+  if(cmd.empty() || cmdOpening.empty()) { return false; }
+  // Held = the (interpolated) command is at the closed end of the trigger range while the fingers stay
+  // open of min_opening, for lag_time s. 2026-12-25 real-robot logs (trigger fully pressed = 0.10):
+  // free closes end at 0.086-0.093, a paper cup at 0.118-0.119, a large bottle at 0.131-0.147; the
+  // driver may pause a free close at ~0.121 for up to ~1.2 s before it closes fully.
+  hand.contactCommandOpening = cmdOpening[0];
+  if(std::isnan(hand.contactMeasuredOpening)) { return false; }
+  const bool commandClosed = hand.contactCommandOpening <= sakeContactHoldCommandMaxOpening_;
+  const bool fingersOpen = hand.contactMeasuredOpening >= sakeContactHoldMeasuredMinOpening_;
+  if(commandClosed && fingersOpen)
   {
-    if(hand.contactLagTime == 0.0) { hand.contactLagStartEncQ = encQ; }
     hand.contactLagTime += ctl.timeStep;
-    const double closingMotion = (hand.contactLagStartEncQ - encQ) * openDirQ;
-    if(closingMotion > mc_rtc::constants::toRad(sakeContactHoldStallMotionDeg_))
-    {
-      // Still closing freely, only slower than the command: restart the window.
-      hand.contactLagTime = ctl.timeStep;
-      hand.contactLagStartEncQ = encQ;
-    }
-    else if(hand.contactLagTime >= sakeContactHoldLagTime_)
+    if(hand.contactLagTime >= sakeContactHoldLagTime_)
     {
       hand.contactHold = true;
-      hand.contactHoldQ = encQ - openDirQ * mc_rtc::constants::toRad(sakeContactHoldSqueezeDeg_);
-      mc_rtc::log::info("[{}] {} gripper contact hold: encoder {:.1f} deg, command {:.1f} deg, holding {:.1f} deg",
-                        name(), side, mc_rtc::constants::toDeg(encQ), mc_rtc::constants::toDeg(cmd[0]),
+      hand.contactLagTime = 0.0;
+      // Squeeze at most squeeze_deg past the contact, and never further closed than the trigger command.
+      const double lag = std::max(0.0, (encQ - cmd[0]) * openDirQ);
+      const double squeeze = std::min(mc_rtc::constants::toRad(sakeContactHoldSqueezeDeg_), lag);
+      hand.contactHoldQ = encQ - openDirQ * squeeze;
+      mc_rtc::log::info("[{}] {} gripper contact hold: measured opening {:.3f}, command opening {:.3f}, "
+                        "holding {:.1f} deg",
+                        name(), side, hand.contactMeasuredOpening, hand.contactCommandOpening,
                         mc_rtc::constants::toDeg(hand.contactHoldQ));
       gripper.setTargetQ(std::vector<double>{hand.contactHoldQ});
       return true;

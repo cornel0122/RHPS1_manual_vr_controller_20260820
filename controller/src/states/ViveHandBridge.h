@@ -5,6 +5,7 @@
 #include <mc_tasks/ForceConstrainedTransformTask.h>
 #include <mc_tasks/PostureTask.h>
 #include <mc_tasks/TransformTask.h>
+#include <limits>
 #include <geometry_msgs/msg/accel_stamped.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
@@ -109,8 +110,14 @@ private:
     // Last contact-hold state reported on the grasp event topic.
     bool contactHoldReported = false;
     double contactLagTime = 0.0;
-    double contactLagStartEncQ = 0.0;
+    // Sake2 opening (same scale as the trigger target: 0 closed, 1 open) of the interpolated command and
+    // of the encoder; NaN until known.
+    double contactCommandOpening = std::numeric_limits<double>::quiet_NaN();
+    double contactMeasuredOpening = std::numeric_limits<double>::quiet_NaN();
     int gripperEncoderIndex = -2; // -2 unresolved, -1 unavailable
+    bool gripperRangeResolved = false;
+    double gripperCloseQ = std::numeric_limits<double>::quiet_NaN();
+    double gripperOpenQ = std::numeric_limits<double>::quiet_NaN();
     Eigen::Vector3d zeroVive = Eigen::Vector3d::Zero();
     Eigen::Matrix3d zeroRotation = Eigen::Matrix3d::Identity();
     sva::PTransformd zeroRobot = sva::PTransformd::Identity();
@@ -208,6 +215,7 @@ private:
   void processGripperRestart(mc_control::fsm::Controller & ctl);
   void pollGripperRestartStatus(mc_control::fsm::Controller & ctl);
   std::string gripperRestartHelperLabel() const;
+  std::string openingPairLabel(const HandState & hand) const;
   std::string gripperHoldingLabel(const HandState & hand) const;
   void updateDelayedInputs();
   double now() const;
@@ -521,9 +529,9 @@ private:
   double gripperSafetyReleaseDeg_ = 0.0;
   double gripperSafetyVmaxPercent_ = 0.05;
   bool sakeContactHoldEnabled_ = true;
-  double sakeContactHoldThresholdDeg_ = 8.0;
-  double sakeContactHoldLagTime_ = 0.1;
-  double sakeContactHoldStallMotionDeg_ = 1.0;
+  double sakeContactHoldCommandMaxOpening_ = 0.118;
+  double sakeContactHoldMeasuredMinOpening_ = 0.115;
+  double sakeContactHoldLagTime_ = 1.5;
   double sakeContactHoldSqueezeDeg_ = 3.0;
   double sakeContactHoldReleaseHysteresis_ = 0.05;
   double adhesionOpenValue_ = 0.0;
